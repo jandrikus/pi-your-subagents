@@ -1,8 +1,8 @@
 /**
  * P0 unit tests for pi-your-subagents config functions.
  *
- * Tests: loadSubagentConfigs, loadSystemPrompt, syncDefaultSubagents,
- * buildSubagentArgs, assembleTask.
+ * Tests: loadAllAgentConfigs,
+ * buildSubagentArgs, assembleTask, directory helpers.
  *
  * All tests use temporary directories — no LLM, no pi CLI, no network.
  */
@@ -13,13 +13,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import {
-  loadSubagentConfigs,
-  loadSystemPrompt,
-  syncDefaultSubagents,
+  loadAllAgentConfigs,
   buildSubagentArgs,
   assembleTask,
   getExtensionConfigDir,
   loadExtensionSettings,
+  getGlobalAgentsDir,
+  getLocalAgentsDir,
   TASK_INLINE_LIMIT,
   type SubagentConfig,
 } from "../extensions/config";
@@ -41,7 +41,6 @@ function makeScoutConfig(overrides: Partial<SubagentConfig> = {}): SubagentConfi
   return {
     name: "scout",
     label: "Scout",
-    description: "A read-only reconnaissance agent.",
     promptSnippet: "Dispatch scout",
     promptGuidelines: ["Always spawn scout before non-trivial work."],
     tools: ["read", "grep", "find", "ls"],
@@ -53,39 +52,67 @@ function makeScoutConfig(overrides: Partial<SubagentConfig> = {}): SubagentConfi
       { name: "scope", description: "What to focus on", required: true },
       { name: "context", description: "Helpful context", required: false },
     ],
+    systemPrompt: "You are Scout, a reconnaissance agent.",
     ...overrides,
   };
 }
 
-// ── loadSubagentConfigs ──────────────────────────────────────────────
+function writeAgentYaml(dir: string, filename: string, content: string): void {
+  writeFile(path.join(dir, filename), content);
+}
 
-describe("loadSubagentConfigs", () => {
-  let tmpDir: string;
+// ── Directory Helpers ────────────────────────────────────────────────
+
+describe("directory helpers", () => {
+  it("getGlobalAgentsDir returns ~/.pi/agents", () => {
+    expect(getGlobalAgentsDir("/home/user")).toBe("/home/user/.pi/agents");
+  });
+
+  it("getLocalAgentsDir returns .pi/agents relative to cwd", () => {
+    expect(getLocalAgentsDir("/home/user/project")).toBe("/home/user/project/.pi/agents");
+  });
+
+  it("getLocalAgentsDir defaults to process.cwd()", () => {
+    const dir = getLocalAgentsDir();
+    expect(dir).toContain(".pi/agents");
+    expect(dir).toBe(path.join(process.cwd(), ".pi", "agents"));
+  });
+
+});
+
+// ── loadAllAgentConfigs ──────────────────────────────────────────────
+
+describe("loadAllAgentConfigs", () => {
+  let globalDir: string;
+  let localDir: string;
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-subagents-test-"));
+    globalDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-global-"));
+    localDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-local-"));
   });
 
   afterEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(globalDir, { recursive: true, force: true });
+    fs.rmSync(localDir, { recursive: true, force: true });
   });
 
-  it("returns empty array for non-existent directory", () => {
-    const configs = loadSubagentConfigs(path.join(tmpDir, "nonexistent"));
+  it("returns empty array for non-existent directories", () => {
+    const configs = loadAllAgentConfigs(
+      path.join(globalDir, "nonexistent"),
+      path.join(localDir, "nonexistent"),
+    );
     expect(configs).toEqual([]);
   });
 
-  it("returns empty array for empty directory", () => {
-    const configs = loadSubagentConfigs(tmpDir);
+  it("returns empty array for empty directories", () => {
+    const configs = loadAllAgentConfigs(globalDir, localDir);
     expect(configs).toEqual([]);
   });
 
-  it("loads a valid subagent config", () => {
-    writeFile(path.join(tmpDir, "scout", "config.yml"), `
+  it("loads a valid agent from global dir", () => {
+    writeAgentYaml(globalDir, "scout.yml", `
 name: scout
 label: Scout
-description: >
-  A reconnaissance agent.
 promptSnippet: Dispatch scout
 promptGuidelines:
   - Always use it.
@@ -102,9 +129,10 @@ parameters:
   - name: scope
     description: Focus area
     required: true
+systemPrompt: "You are Scout."
 `);
 
-    const configs = loadSubagentConfigs(tmpDir);
+    const configs = loadAllAgentConfigs(globalDir, localDir);
     expect(configs).toHaveLength(1);
     expect(configs[0].name).toBe("scout");
     expect(configs[0].label).toBe("Scout");
@@ -112,64 +140,92 @@ parameters:
     expect(configs[0].parameters).toHaveLength(2);
     expect(configs[0].parameters[0].name).toBe("target");
     expect(configs[0].parameters[0].required).toBe(true);
+    expect(configs[0].systemPrompt).toBe("You are Scout.");
   });
 
-  it("skips directories without config.yml", () => {
-    mkdir(tmpDir, "empty-agent");
-    writeFile(path.join(tmpDir, "scout", "config.yml"), `
+  it("loads .yaml extension as well", () => {
+    writeAgentYaml(globalDir, "scout.yaml", `
 name: scout
 label: Scout
-description: A scout.
-promptSnippet: ""
+promptSnippet: Dispatch scout
 promptGuidelines: []
 tools: [read]
-taskTemplate: "Examine: {target}"
-parameters: []
-`);
-
-    const configs = loadSubagentConfigs(tmpDir);
-    expect(configs).toHaveLength(1);
-    expect(configs[0].name).toBe("scout");
-  });
-
-  it("skips invalid YAML", () => {
-    writeFile(path.join(tmpDir, "bad", "config.yml"), `{[not valid yaml`);
-    const configs = loadSubagentConfigs(tmpDir);
-    expect(configs).toEqual([]);
-  });
-
-  it("skips configs missing required fields", () => {
-    writeFile(path.join(tmpDir, "incomplete", "config.yml"), `
-name: incomplete
-# missing: label, description, tools, parameters, promptGuidelines
-`);
-
-    const configs = loadSubagentConfigs(tmpDir);
-    expect(configs).toEqual([]);
-  });
-
-  it("loads multiple subagents", () => {
-    writeFile(path.join(tmpDir, "scout", "config.yml"), `
-name: scout
-label: Scout
-description: Scout agent.
-promptSnippet: ""
-promptGuidelines: []
-tools: [read]
+model: ""
+extensions: []
 taskTemplate: "Examine: {target}"
 parameters:
   - name: target
     description: Target
     required: true
+systemPrompt: "You are Scout."
 `);
 
-    writeFile(path.join(tmpDir, "researcher", "config.yml"), `
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toHaveLength(1);
+    expect(configs[0].name).toBe("scout");
+  });
+
+  it("skips non-yml files", () => {
+    writeFile(path.join(globalDir, "scout.md"), "human notes");
+    writeFile(path.join(globalDir, "README.txt"), "readme");
+
+    writeAgentYaml(globalDir, "scout.yml", `
+name: scout
+label: Scout
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toHaveLength(1);
+  });
+
+  it("skips invalid YAML", () => {
+    writeAgentYaml(globalDir, "bad.yml", `{[not valid yaml`);
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toEqual([]);
+  });
+
+  it("skips configs missing required fields", () => {
+    writeAgentYaml(globalDir, "incomplete.yml", `
+name: incomplete
+# missing: label, parameters, promptGuidelines
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toEqual([]);
+  });
+
+  it("loads multiple agents from global dir", () => {
+    writeAgentYaml(globalDir, "scout.yml", `
+name: scout
+label: Scout
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+taskTemplate: "Examine: {target}"
+parameters:
+  - name: target
+    description: Target
+    required: true
+systemPrompt: "ok"
+`);
+
+    writeAgentYaml(globalDir, "researcher.yml", `
 name: researcher
 label: Researcher
-description: Research agent.
 promptSnippet: ""
 promptGuidelines: []
 tools: [search, fetch]
+model: ""
 extensions:
   - npm:pi-search-tool
 taskTemplate: "Research: {goal}"
@@ -180,207 +236,127 @@ parameters:
   - name: context
     description: Context
     required: true
+systemPrompt: "ok"
 `);
 
-    const configs = loadSubagentConfigs(tmpDir);
+    const configs = loadAllAgentConfigs(globalDir, localDir);
     expect(configs).toHaveLength(2);
-    expect(configs.map((c) => c.name).sort()).toEqual(["researcher", "scout"]);
-    expect(configs.find((c) => c.name === "researcher")!.extensions).toEqual(["npm:pi-search-tool"]);
+    // Sorted by name
+    expect(configs[0].name).toBe("researcher");
+    expect(configs[1].name).toBe("scout");
+    expect(configs[0].extensions).toEqual(["npm:pi-search-tool"]);
+  });
+
+  it("local agents override global agents with same name", () => {
+    writeAgentYaml(globalDir, "scout.yml", `
+name: scout
+label: Scout (global)
+promptSnippet: "global scout"
+promptGuidelines: []
+tools: [read]
+model: "global-model"
+extensions: []
+taskTemplate: "Global: {target}"
+parameters:
+  - name: target
+    description: Target
+    required: true
+systemPrompt: "global prompt"
+`);
+
+    writeAgentYaml(localDir, "scout.yml", `
+name: scout
+label: Scout (local)
+promptSnippet: "local scout"
+promptGuidelines: []
+tools: [read, grep, find, ls, write]
+model: "local-model"
+extensions: []
+taskTemplate: "Local: {target}"
+parameters:
+  - name: target
+    description: Target
+    required: true
+systemPrompt: "Local prompt"
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toHaveLength(1);
+    expect(configs[0].label).toBe("Scout (local)");
+    expect(configs[0].model).toBe("local-model");
+    expect(configs[0].tools).toEqual(["read", "grep", "find", "ls", "write"]);
+    expect(configs[0].promptSnippet).toBe("local scout");
+    expect(configs[0].systemPrompt).toBe("Local prompt");
+  });
+
+  it("loads agents from both dirs when names don't collide", () => {
+    writeAgentYaml(globalDir, "scout.yml", `
+name: scout
+label: Scout
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+
+    writeAgentYaml(localDir, "reviewer.yml", `
+name: reviewer
+label: Reviewer
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toHaveLength(2);
+    expect(configs.map((c) => c.name).sort()).toEqual(["reviewer", "scout"]);
+  });
+
+  it("skips agents missing systemPrompt", () => {
+    writeAgentYaml(globalDir, "nosystem.yml", `
+name: nosystem
+label: No System
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+taskTemplate: ""
+parameters: []
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toEqual([]);
   });
 
   it("sets default values for optional fields", () => {
-    writeFile(path.join(tmpDir, "minimal", "config.yml"), `
+    writeAgentYaml(globalDir, "minimal.yml", `
 name: minimal
 label: Minimal
-description: Minimal agent.
 promptSnippet: ""
 promptGuidelines: []
 tools: []
+model: ""
+extensions: []
 taskTemplate: ""
 parameters: []
+systemPrompt: "You are minimal."
 `);
 
-    const configs = loadSubagentConfigs(tmpDir);
+    const configs = loadAllAgentConfigs(globalDir, localDir);
     expect(configs).toHaveLength(1);
     expect(configs[0].model).toBe("");
     expect(configs[0].extensions).toEqual([]);
-    expect(configs[0].promptSnippet).toBe("");
-  });
-});
-
-// ── loadSystemPrompt ─────────────────────────────────────────────────
-
-describe("loadSystemPrompt", () => {
-  let tmpDir: string;
-
-  beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sp-test-"));
-  });
-
-  afterEach(() => {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  const defaultPrompt = "You are a helpful agent.";
-
-  it("returns default prompt when no override files exist", () => {
-    const result = loadSystemPrompt(tmpDir, defaultPrompt);
-    expect(result).toBe(defaultPrompt);
-  });
-
-  it("prepends content before default", () => {
-    writeFile(path.join(tmpDir, "prepend-system-prompt.md"), "Prepend content");
-    const result = loadSystemPrompt(tmpDir, defaultPrompt);
-    expect(result).toBe("Prepend content\n\n" + defaultPrompt);
-  });
-
-  it("appends content after default", () => {
-    writeFile(path.join(tmpDir, "append-system-prompt.md"), "Append content");
-    const result = loadSystemPrompt(tmpDir, defaultPrompt);
-    expect(result).toBe(defaultPrompt + "\n\nAppend content");
-  });
-
-  it("combines prepend and append", () => {
-    writeFile(path.join(tmpDir, "prepend-system-prompt.md"), "Pre");
-    writeFile(path.join(tmpDir, "append-system-prompt.md"), "Post");
-    const result = loadSystemPrompt(tmpDir, defaultPrompt);
-    expect(result).toBe("Pre\n\n" + defaultPrompt + "\n\nPost");
-  });
-
-  it("replace overrides completely", () => {
-    writeFile(path.join(tmpDir, "replace-system-prompt.md"), "Replacement prompt");
-    writeFile(path.join(tmpDir, "prepend-system-prompt.md"), "Pre");
-    const result = loadSystemPrompt(tmpDir, defaultPrompt);
-    expect(result).toBe("Replacement prompt");
-  });
-
-  it("treats comment-only files as empty", () => {
-    writeFile(path.join(tmpDir, "prepend-system-prompt.md"), "# Just a comment\n# Another comment");
-    const result = loadSystemPrompt(tmpDir, defaultPrompt);
-    expect(result).toBe(defaultPrompt);
-  });
-
-  it("treats whitespace-only files as empty", () => {
-    writeFile(path.join(tmpDir, "prepend-system-prompt.md"), "\n\n   \n");
-    const result = loadSystemPrompt(tmpDir, defaultPrompt);
-    expect(result).toBe(defaultPrompt);
-  });
-});
-
-// ── syncDefaultSubagents ────────────────────────────────────────────
-
-describe("syncDefaultSubagents", () => {
-  let sourceDir: string;
-  let globalDir: string;
-
-  beforeEach(() => {
-    sourceDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-src-"));
-    globalDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-global-"));
-  });
-
-  afterEach(() => {
-    fs.rmSync(sourceDir, { recursive: true, force: true });
-    fs.rmSync(globalDir, { recursive: true, force: true });
-  });
-
-  it("creates global subagent directories on first run", () => {
-    writeFile(path.join(sourceDir, "scout", "config.yml"), `
-name: scout
-label: Scout
-description: Scout agent.
-promptSnippet: ""
-promptGuidelines: []
-tools: [read]
-taskTemplate: ""
-parameters: []
-`);
-    writeFile(path.join(sourceDir, "scout", "default-system-prompt.md"), "Default prompt v1");
-
-    syncDefaultSubagents(sourceDir, globalDir);
-
-    expect(fs.existsSync(path.join(globalDir, "scout", "config.yml"))).toBe(true);
-    expect(fs.existsSync(path.join(globalDir, "scout", "default-system-prompt.md"))).toBe(true);
-    expect(fs.readFileSync(path.join(globalDir, "scout", "default-system-prompt.md"), "utf-8")).toBe("Default prompt v1");
-  });
-
-  it("creates user-customizable placeholder files", () => {
-    writeFile(path.join(sourceDir, "scout", "config.yml"), `
-name: scout
-label: Scout
-description: Scout agent.
-promptSnippet: ""
-promptGuidelines: []
-tools: [read]
-taskTemplate: ""
-parameters: []
-`);
-    writeFile(path.join(sourceDir, "scout", "default-system-prompt.md"), "prompt");
-
-    syncDefaultSubagents(sourceDir, globalDir);
-
-    expect(fs.existsSync(path.join(globalDir, "scout", "prepend-system-prompt.md"))).toBe(true);
-    expect(fs.existsSync(path.join(globalDir, "scout", "append-system-prompt.md"))).toBe(true);
-    expect(fs.existsSync(path.join(globalDir, "scout", "replace-system-prompt.md"))).toBe(true);
-  });
-
-  it("updates default prompt when changed", () => {
-    writeFile(path.join(sourceDir, "scout", "config.yml"), `
-name: scout
-label: Scout
-description: Scout agent.
-promptSnippet: ""
-promptGuidelines: []
-tools: [read]
-taskTemplate: ""
-parameters: []
-`);
-    writeFile(path.join(sourceDir, "scout", "default-system-prompt.md"), "Prompt v1");
-    syncDefaultSubagents(sourceDir, globalDir);
-
-    // Change source prompt
-    writeFile(path.join(sourceDir, "scout", "default-system-prompt.md"), "Prompt v2");
-    syncDefaultSubagents(sourceDir, globalDir);
-
-    expect(fs.readFileSync(path.join(globalDir, "scout", "default-system-prompt.md"), "utf-8")).toBe("Prompt v2");
-  });
-
-  it("never overwrites user files", () => {
-    writeFile(path.join(sourceDir, "scout", "config.yml"), `
-name: scout
-label: Scout
-description: Scout agent.
-promptSnippet: ""
-promptGuidelines: []
-tools: [read]
-taskTemplate: ""
-parameters: []
-`);
-    writeFile(path.join(sourceDir, "scout", "default-system-prompt.md"), "prompt");
-    syncDefaultSubagents(sourceDir, globalDir);
-
-    // User customizes prepend
-    writeFile(path.join(globalDir, "scout", "prepend-system-prompt.md"), "My custom prepend");
-    // User customizes config.yml
-    writeFile(path.join(globalDir, "scout", "config.yml"), "modified: true");
-
-    syncDefaultSubagents(sourceDir, globalDir);
-
-    expect(fs.readFileSync(path.join(globalDir, "scout", "prepend-system-prompt.md"), "utf-8")).toBe("My custom prepend");
-    expect(fs.readFileSync(path.join(globalDir, "scout", "config.yml"), "utf-8")).toBe("modified: true");
-  });
-
-  it("skips source directories without config.yml", () => {
-    mkdir(sourceDir, "no-config");
-    writeFile(path.join(sourceDir, "no-config", "default-system-prompt.md"), "prompt");
-
-    syncDefaultSubagents(sourceDir, globalDir);
-
-    expect(fs.existsSync(path.join(globalDir, "no-config"))).toBe(false);
-  });
-
-  it("does nothing when source directory is empty", () => {
-    syncDefaultSubagents(sourceDir, globalDir);
-    // Should not throw
+    expect(configs[0].systemPrompt).toBe("You are minimal.");
   });
 });
 

@@ -1,13 +1,15 @@
 /**
  * pi-your-subagents — Configurable, user-extensible subagents for pi.
  *
- * Discovers subagents from ~/.pi/subagents/<name>/config.yml,
- * registers each as an LLM-callable tool with keyboard shortcuts
+ * Discovers agents from ~/.pi/agents/*.yml (global) and .pi/agents/*.yml
+ * (local, per-project). Local agents take precedence over global ones with
+ * the same name.
+ *
+ * Each agent is registered as an LLM-callable tool with keyboard shortcuts
  * for a control panel. Subagents run as background pi child processes
  * with live progress widgets.
  *
- * Default subagents (scout, researcher) ship in the extension and
- * are synced to ~/.pi/subagents/ on session start.
+ * Agent definitions are loaded from the Awesome Agents Library.
  */
 
 import * as fs from "node:fs";
@@ -24,14 +26,11 @@ import type { ActiveSubagent as ActiveSubagentInfo } from "./control-panel";
 import { createControlPanel } from "./control-panel";
 import type { SubagentConfig } from "./config";
 import {
-  getSubagentsDir,
-  getSourceDir,
-  getSourceSubagentsDir,
+  getGlobalAgentsDir,
+  getLocalAgentsDir,
   getExtensionConfigDir,
   loadExtensionSettings,
-  loadSubagentConfigs,
-  loadSystemPrompt,
-  syncDefaultSubagents,
+  loadAllAgentConfigs,
   assembleTask,
 } from "./config";
 import { runSubagent } from "./subagent-runner";
@@ -77,10 +76,9 @@ let loadedConfigs: SubagentConfig[] = [];
 // ── Main Extension ───────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-  // ── Session Start: Sync subagents, load configs ──
+  // ── Session Start: Sync agents, load configs ──
   pi.on("session_start", async () => {
-    const sourceSubagentsDir = getSourceSubagentsDir(getSourceDir());
-    const globalSubagentsDir = getSubagentsDir();
+    const globalAgentsDir = getGlobalAgentsDir();
     const extConfigDir = getExtensionConfigDir();
 
     // Ensure extension config dir exists
@@ -92,11 +90,9 @@ export default function (pi: ExtensionAPI) {
       fs.writeFileSync(settingsPath, JSON.stringify({ keybinding: 1 }, null, 2) + "\n", "utf-8");
     }
 
-    // Sync default subagents from extension source to global directory
-    syncDefaultSubagents(sourceSubagentsDir, globalSubagentsDir);
-
-    // Load all discovered subagent configs
-    loadedConfigs = loadSubagentConfigs(globalSubagentsDir);
+    // Load all discovered agent configs (global + local, local takes precedence)
+    const localAgentsDir = getLocalAgentsDir();
+    loadedConfigs = loadAllAgentConfigs(globalAgentsDir, localAgentsDir);
 
     // Register/re-register all tools and control panel
     registerAll();
@@ -149,7 +145,6 @@ export default function (pi: ExtensionAPI) {
     }
 
     const toolName = config.name;
-    const isResearcher = toolName === "researcher";
 
     pi.registerTool({
       name: toolName,
@@ -159,9 +154,7 @@ export default function (pi: ExtensionAPI) {
       promptGuidelines: config.promptGuidelines,
       parameters: Type.Object(schemaFields),
       async execute(toolCallId: any, params: any, signal: any, _onUpdate: any, ctx: any) {
-        const globalSubagentsDir = getSubagentsDir();
-        const agentDir = path.join(globalSubagentsDir, config.name);
-        const systemPrompt = loadSystemPrompt(agentDir, config.systemPrompt || `You are a subagent named "${config.name}".`);
+        const systemPrompt = config.systemPrompt;
         const model = config.model || undefined;
         const startTime = Date.now();
         const task = assembleTask(config, params as Record<string, string>);
@@ -243,7 +236,7 @@ export default function (pi: ExtensionAPI) {
           "",
           `The ${config.name} is running in the background. Results will be delivered automatically when complete.`,
         ];
-        if (!isResearcher) {
+        if (toolName !== "research") {
           statusLines.push("Do NOT read, grep, or explore files yourself while the subagent is working — it is doing that for you.");
           statusLines.push("You may spawn additional subagents for unrelated targets in parallel.");
         }
@@ -423,7 +416,7 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
-  // ── Register all discovered subagents ──
+  // ── Register all discovered agents ──
   // Called after configs are loaded. The session_start handler above
   // populates loadedConfigs. Since session_start fires before tools
   // are registered, this works.

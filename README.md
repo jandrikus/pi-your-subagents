@@ -1,106 +1,68 @@
-# pi-agentic-scout
+# pi-your-subagents
 
-A [pi](https://pi.dev) extension that provides a cheap, read-only reconnaissance agent called **Scout**.
+A [pi](https://pi.dev) extension that provides configurable, user-extensible subagents using agent definitions from the [Awesome Agents Library](https://github.com/jandrikus/awesome-agents-library).
 
-Before any non-trivial work, spawn Scout to map the area you're about to touch. It's fast, uses a small model with read-only tools, and catches stale assumptions — so you don't waste time going down the wrong path.
+## Agent Sources
+
+Agents are defined as `.yml` files in two locations:
+
+| Location | Path | Purpose |
+|----------|------|---------|
+| Global | `~/.pi/agents/` | Default agents sync here on first run, user can customize |
+| Local | `.pi/agents/` | Project-specific overrides (takes precedence) |
+
+Local agents take precedence over global agents with the same name. Each `.yml` file contains the full agent definition: name, label, tools, system prompt, parameters, etc.
+
+Agent definitions are loaded from the [Awesome Agents Library](https://github.com/jandrikus/awesome-agents-library). To add agents, copy `.yml` files from the library into `~/.pi/agents/` (global) or `.pi/agents/` (per-project).
+
+## Features
+
+- **Background execution** — Subagents run as `pi` child processes with live TUI progress widgets
+- **Local precedence** — `.pi/agents/agent.yml` overrides `~/.pi/agents/agent.yml`
+- **Agent control panel** — `Ctrl+Shift+1` to stop, cancel, or view running agents
+- **Activity timeout** — Detects stuck processes (10 min) and marks as failed
+
+## Agent YAML Format
+
+```yaml
+name: my-agent
+label: My Agent
+promptSnippet: One-line description for the parent LLM
+promptGuidelines:
+  - "When to use this agent..."
+tools:
+  - read
+  - grep
+model: ""            # empty = use parent model
+extensions: []       # empty = no extensions
+taskTemplate: "Do X: {param1}"
+parameters:
+  - name: param1
+    description: "What param1 means"
+    required: true
+systemPrompt: >
+  System prompt for the agent when spawned.
+```
 
 ## Installation
 
 ```bash
-pi install npm:pi-agentic-scout
+pi install npm:pi-your-subagents
 ```
-
-This installs the extension and adds it to your settings automatically.
-
-## Usage
-
-Scout is automatically available after installation. Just ask your agent to scout before making changes:
-
-```
-Use scout to map the authentication module before making changes
-```
-
-```
-Scout the config directory to understand how env vars are structured
-```
-
-Or with parameters directly:
-
-| Parameter | Required | Description |
-|-----------|----------|-------------|
-| `target` | Yes | What to examine: a path, directory, module, or area of the project |
-| `scope` | Yes | What to focus on: `'full project'` or narrow like `'API routes'` |
-| `context` | No | Anything that helps orient: language, framework, your goal |
-
-## How It Works
-
-1. Scout spawns a **background pi process** with read-only tools (`read`, `grep`, `find`, `ls`)
-2. A **live progress widget** appears above the editor showing real-time tool execution, token usage, and cost
-3. When finished, a **structured report** is delivered as a follow-up message in your session
-
-Scout uses a small model to minimize cost — run it freely before any work.
-
-## Features
-
-- **Read-only analysis** — Scout only reads files, greps, finds, and lists directories
-- **Live progress widget** — See tool calls, token usage, context window %, and cost in real time
-- **Agent control panel** — `Ctrl+Shift+1` to stop, cancel, or retry running agents
-- **Auto-retry on transient errors** — Transparently retries on 429, 5xx, and network errors (up to 3 attempts with exponential backoff)
-- **Customizable system prompt** — Edit via config files that survive updates
-- **Activity timeout** — Detects stuck processes (2 min) and marks as "probably failed"
-
-## Agent Control Panel
-
-Press `Ctrl+Shift+1` to open the control panel. From there you can:
-
-| Key | Action | Effect |
-|-----|--------|--------|
-| `S` | Stop | Pauses agent, keeps widget visible, no LLM feedback |
-| `C` | Cancel | Kills agent, sends "canceled by user" to LLM, removes widget |
-| `R` | Retry | Restarts agent fresh, reuses same widget |
-| `A` | Stop All | Stops all running agents |
-| `Esc` | Close | Closes the control panel |
 
 ## Configuration
 
-### Settings
-
-Extension settings live in `settings.json`:
-
-- **Global**: `~/.pi/config/pi-agentic-scout/settings.json`
+Extension settings live in `~/.pi/config/pi-your-subagents/settings.json`:
 
 ```json
 {
-  "model": "xiaomi-token-plan-ams/mimo-v2.5",
   "keybinding": 1
 }
 ```
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| `model` | *(empty)* | Model to use (empty = pi's default) |
 | `keybinding` | `1` | Number key for control panel (`Ctrl+Shift+N`) |
-
-### System Prompt Customization
-
-Three files in the config directory let you customize Scout's behavior:
-
-| File | Purpose | Survives Updates |
-|------|---------|------------------|
-| `prepend-system-prompt.md` | Added before the default prompt | ✅ |
-| `append-system-prompt.md` | Added after the default prompt | ✅ |
-| `replace-system-prompt.md` | Replaces the default prompt entirely | ✅ |
-
-Lines starting with `#` are treated as comments and ignored.
-
-**Priority**: If `replace-system-prompt.md` has non-comment content, it is used entirely. Otherwise, prepend + default + append are combined.
-
-## Security
-
-- Scout is **read-only** by design — it cannot modify files or execute code
-- It only has access to: `read`, `grep`, `find`, `ls`
-- Uses `--no-skills` to prevent skill interference
-- Runs with `--no-session` so it doesn't persist state
 
 ## License
 

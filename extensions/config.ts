@@ -1,16 +1,16 @@
 /**
  * Config functions for pi-your-subagents.
  *
- * Subagents are defined by config.yml files in ~/.pi/subagents/<name>/.
- * Default subagents ship in the extension source subagents/ directory and
- * are synced to the global directory on session start.
+ * Agents are defined by .yml files in agents/ directories:
+ *   - Global: ~/.pi/agents/
+ *   - Local:  .pi/agents/ (relative to project root)
  *
- * System prompt composition (per subagent):
- *  1. replace-system-prompt.md  → use as-is (no default appended)
- *  2. Otherwise: prepend + default + append, joined by "\n\n"
+ * Local agents take precedence over global ones with the same name.
+ * Each .yml file contains the full agent definition (name, label, tools,
+ * systemPrompt, parameters, etc.).
+ *
  */
 
-import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -35,8 +35,8 @@ export interface SubagentConfig {
   extensions: string[]; // e.g. ["npm:pi-search-tool"]; empty = --no-extensions
   taskTemplate: string; // e.g. "Examine the following target: {target}\n\nScope: {scope}"
   parameters: SubagentParameter[];
-  /** System prompt for the subagent. Comes from the YAML's systemPrompt field. */
-  systemPrompt?: string;
+  /** System prompt for the subagent. Required — agents without one are skipped. */
+  systemPrompt: string;
 }
 
 // ── Extension Settings ───────────────────────────────────────────────
@@ -65,181 +65,104 @@ export function loadExtensionSettings(configDir?: string): ExtensionSettings {
 
 // ── Directory Paths ───────────────────────────────────────────────────
 
-/** Returns the global subagents directory: ~/.pi/subagents/ */
-export function getSubagentsDir(home?: string): string {
-  return path.join(home ?? os.homedir(), ".pi", "subagents");
+/** Returns the global agents directory: ~/.pi/agents/ */
+export function getGlobalAgentsDir(home?: string): string {
+  return path.join(home ?? os.homedir(), ".pi", "agents");
 }
 
-/** Returns the source directory for this extension. */
-export function getSourceDir(__dirnameOverride?: string): string {
-  if (__dirnameOverride !== undefined) return __dirnameOverride;
-  return typeof __dirname !== "undefined"
-    ? __dirname
-    : path.dirname(new URL(import.meta.url).pathname);
-}
-
-/** Returns the source subagents directory: <sourceDir>/../subagents/ */
-export function getSourceSubagentsDir(sourceDir?: string): string {
-  return path.join(sourceDir ?? getSourceDir(), "..", "subagents");
+/** Returns the local agents directory: .pi/agents/ relative to the given cwd. */
+export function getLocalAgentsDir(cwd?: string): string {
+  return path.join(cwd ?? process.cwd(), ".pi", "agents");
 }
 
 // ── Config Loading ────────────────────────────────────────────────────
 
 /**
- * Loads all subagent configs from the given subagents directory.
- *
- * Scans for directories containing a config.yml file. Invalid or missing
- * configs are silently skipped.
+ * Parses a single agent YAML file and returns a SubagentConfig, or null
+ * if the file is missing, invalid, or incomplete.
  */
-export function loadSubagentConfigs(subagentsDir: string): SubagentConfig[] {
-  const configs: SubagentConfig[] = [];
+function parseAgentYaml(filePath: string): SubagentConfig | null {
+  try {
+    const raw = fs.readFileSync(filePath, "utf-8");
+    const parsed = parseYaml(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    const cfg = parsed as Record<string, unknown>;
+
+    // Validate required fields
+    if (typeof cfg.name !== "string" || typeof cfg.label !== "string") return null;
+    if (typeof cfg.systemPrompt !== "string") return null;
+    if (!Array.isArray(cfg.parameters)) return null;
+    if (!Array.isArray(cfg.promptGuidelines)) return null;
+    if (cfg.tools !== undefined && !Array.isArray(cfg.tools)) return null;
+
+    return {
+      name: cfg.name as string,
+      label: cfg.label as string,
+      promptSnippet: typeof cfg.promptSnippet === "string" ? cfg.promptSnippet : "",
+      promptGuidelines: cfg.promptGuidelines as string[],
+      tools: Array.isArray(cfg.tools) ? (cfg.tools as string[]) : [],
+      model: typeof cfg.model === "string" ? (cfg.model as string) : "",
+      extensions: Array.isArray(cfg.extensions) ? (cfg.extensions as string[]) : [],
+      taskTemplate: typeof cfg.taskTemplate === "string" ? cfg.taskTemplate : "",
+      parameters: (cfg.parameters as Array<Record<string, unknown>>).map((p) => ({
+        name: p.name as string,
+        description: p.description as string,
+        required: p.required !== false,
+      })),
+      systemPrompt: cfg.systemPrompt as string,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Loads agent configs from a single agents directory (flat *.yml files).
+ * Returns a Map from agent name to config.
+ */
+function loadAgentConfigsFromDir(dir: string): Map<string, SubagentConfig> {
+  const map = new Map<string, SubagentConfig>();
 
   let entries: fs.Dirent[];
   try {
-    entries = fs.readdirSync(subagentsDir, { withFileTypes: true });
+    entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
-    return configs; // directory doesn't exist yet
+    return map; // directory doesn't exist
   }
 
   for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const configPath = path.join(subagentsDir, entry.name, "config.yml");
-    try {
-      const raw = fs.readFileSync(configPath, "utf-8");
-      const parsed = parseYaml(raw);
-      if (!parsed || typeof parsed !== "object") continue;
-      const cfg = parsed as Record<string, unknown>;
+    if (!entry.isFile()) continue;
+    if (!entry.name.endsWith(".yml") && !entry.name.endsWith(".yaml")) continue;
 
-      // Validate required fields
-      if (typeof cfg.name !== "string" || typeof cfg.label !== "string") continue;
-      if (!Array.isArray(cfg.parameters)) continue;
-      if (!Array.isArray(cfg.promptGuidelines)) continue;
-      // tools defaults to empty (unrestricted) if omitted
-      if (cfg.tools !== undefined && !Array.isArray(cfg.tools)) continue;
-
-      const config: SubagentConfig = {
-        name: cfg.name as string,
-        label: cfg.label as string,
-        promptSnippet: typeof cfg.promptSnippet === "string" ? cfg.promptSnippet : "",
-        promptGuidelines: cfg.promptGuidelines as string[],
-        tools: Array.isArray(cfg.tools) ? (cfg.tools as string[]) : [],
-        model: typeof cfg.model === "string" ? (cfg.model as string) : "",
-        extensions: Array.isArray(cfg.extensions) ? (cfg.extensions as string[]) : [],
-        taskTemplate: typeof cfg.taskTemplate === "string" ? cfg.taskTemplate : "",
-        parameters: (cfg.parameters as Array<Record<string, unknown>>).map((p) => ({
-          name: p.name as string,
-          description: p.description as string,
-          required: p.required !== false,
-        })),
-        systemPrompt: typeof cfg.systemPrompt === "string" ? cfg.systemPrompt : undefined,
-      };
-
-      configs.push(config);
-    } catch {
-      // skip invalid configs
+    const config = parseAgentYaml(path.join(dir, entry.name));
+    if (config) {
+      map.set(config.name, config);
     }
   }
 
-  return configs;
-}
-
-// ── System Prompt Loading ─────────────────────────────────────────────
-
-/**
- * Reads non-comment content from a file.
- * Returns null if the file doesn't exist or has only comments/whitespace.
- */
-export function readNonCommentContent(filePath: string): string | null {
-  try {
-    if (!fs.existsSync(filePath)) return null;
-    const content = fs.readFileSync(filePath, "utf-8").trim();
-    const nonCommentLines = content
-      .split("\n")
-      .filter((line) => !line.startsWith("#") && line.trim());
-    return nonCommentLines.length > 0 ? content : null;
-  } catch {
-    return null;
-  }
+  return map;
 }
 
 /**
- * Assembles a subagent system prompt from override files and the config's systemPrompt.
+ * Loads all agent configs from global and local directories.
+ * Local agents take precedence over global agents with the same name.
  *
- * Resolution order:
- *  1. replace-system-prompt.md → return as-is
- *  2. Otherwise: prepend-content + systemPrompt + append-content
- *
- * @param agentDir     Path to the subagent directory (~/.pi/subagents/<name>/)
- * @param systemPrompt  The system prompt from the agent's config.yml
+ * Returns an array of SubagentConfig, sorted by name.
  */
-export function loadSystemPrompt(agentDir: string, systemPrompt: string): string {
-  const replaceContent = readNonCommentContent(path.join(agentDir, "replace-system-prompt.md"));
-  if (replaceContent) return replaceContent;
-
-  const prependContent = readNonCommentContent(path.join(agentDir, "prepend-system-prompt.md"));
-  const appendContent = readNonCommentContent(path.join(agentDir, "append-system-prompt.md"));
-
-  const parts: string[] = [];
-  if (prependContent) parts.push(prependContent);
-  parts.push(systemPrompt);
-  if (appendContent) parts.push(appendContent);
-
-  return parts.join("\n\n");
-}
-
-// ── Default Subagent Sync ─────────────────────────────────────────────
-
-/**
- * Computes a SHA-256 hash of file content for change detection.
- */
-function fileHash(filePath: string): string | null {
-  try {
-    const content = fs.readFileSync(filePath);
-    return crypto.createHash("sha256").update(content).digest("hex");
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Syncs default subagents from the source directory to the global directory.
- *
- * - On first run: copies config.yml from source to global.
- * - On subsequent runs: config.yml in global is never overwritten (user owns it).
- *   The system prompt is now part of config.yml — user customization uses
- *   prepend/append/replace .md files in the global directory.
- */
-export function syncDefaultSubagents(
-  sourceDir: string,
+export function loadAllAgentConfigs(
   globalDir: string,
-): void {
-  try { fs.mkdirSync(globalDir, { recursive: true }); } catch { /* ok */ }
+  localDir: string,
+): SubagentConfig[] {
+  // Load global agents first
+  const merged = loadAgentConfigsFromDir(globalDir);
 
-  let sourceEntries: fs.Dirent[];
-  try {
-    sourceEntries = fs.readdirSync(sourceDir, { withFileTypes: true });
-  } catch {
-    return; // no source subagents directory
+  // Load local agents — override globals with the same name
+  const localMap = loadAgentConfigsFromDir(localDir);
+  for (const [name, config] of localMap) {
+    merged.set(name, config);
   }
 
-  for (const entry of sourceEntries) {
-    if (!entry.isDirectory()) continue;
-    const agentName = entry.name;
-    const srcAgentDir = path.join(sourceDir, agentName);
-    const globalAgentDir = path.join(globalDir, agentName);
-
-    // Check for config.yml (required for a valid subagent)
-    const srcConfig = path.join(srcAgentDir, "config.yml");
-    if (!fs.existsSync(srcConfig)) continue;
-
-    try { fs.mkdirSync(globalAgentDir, { recursive: true }); } catch { /* ok */ }
-
-    // Copy config.yml only if it doesn't exist in global (first-time install)
-    const globalConfig = path.join(globalAgentDir, "config.yml");
-    if (!fs.existsSync(globalConfig)) {
-      fs.copyFileSync(srcConfig, globalConfig);
-    }
-  }
+  return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 // ── Pi Arg Builder ────────────────────────────────────────────────────

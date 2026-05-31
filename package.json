@@ -5,7 +5,7 @@
   "license": "Apache-2.0",
   "keywords": ["pi-package", "pi-extension", "subagents", "scout", "research"],
   "description": "A pi extension providing configurable, user-extensible subagents (scout, researcher, and more)",
-  "files": ["extensions", "subagents"],
+  "files": ["extensions"],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jandrikus/pi-your-subagents.git"
