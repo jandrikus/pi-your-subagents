@@ -1,7 +1,7 @@
 /**
  * Control panel overlay for managing subagents.
  *
- * Shows ALL discovered subagent types with their descriptions and
+ * Shows ALL discovered subagent types with their prompt snippets and
  * marks which are currently running with live duration. Only active
  * subagents get Stop/Cancel actions.
  *
@@ -86,9 +86,9 @@ export function createControlPanel(
           }
         } else {
           // Idle — show name and prompt snippet
-          const desc = (config.promptSnippet || config.description || config.label).length > 52
-            ? (config.promptSnippet || config.description || config.label).slice(0, 49) + "..."
-            : (config.promptSnippet || config.description || config.label);
+          const desc = config.promptSnippet.length > 52
+            ? config.promptSnippet.slice(0, 49) + "..."
+            : config.promptSnippet;
 
           panel.addChild(new Text(
             `  ${theme.fg("dim", "○")} ${theme.fg("accent", theme.bold(`[${config.label}]`))}  ${theme.fg("muted", "idle")}`,

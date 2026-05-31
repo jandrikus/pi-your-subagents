@@ -154,7 +154,7 @@ export default function (pi: ExtensionAPI) {
     pi.registerTool({
       name: toolName,
       label: config.label,
-      description: config.promptSnippet || config.description || config.label,
+      description: config.promptSnippet,
       promptSnippet: config.promptSnippet,
       promptGuidelines: config.promptGuidelines,
       parameters: Type.Object(schemaFields),

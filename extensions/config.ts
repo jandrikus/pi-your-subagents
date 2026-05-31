@@ -27,8 +27,6 @@ export interface SubagentParameter {
 export interface SubagentConfig {
   name: string;
   label: string;
-  /** @deprecated Replaced by promptSnippet — kept for backward compat with old configs. */
-  description?: string;
   promptSnippet: string;
   promptGuidelines: string[];
   /** Tools available to the subagent (e.g. read, grep, bash, write). Empty = unrestricted (all built-in tools). */
@@ -122,9 +120,6 @@ export function loadSubagentConfigs(subagentsDir: string): SubagentConfig[] {
       const config: SubagentConfig = {
         name: cfg.name as string,
         label: cfg.label as string,
-        description: typeof cfg.description === "string"
-          ? (cfg.description as string).replace(/\s+/g, " ").trim()
-          : undefined,
         promptSnippet: typeof cfg.promptSnippet === "string" ? cfg.promptSnippet : "",
         promptGuidelines: cfg.promptGuidelines as string[],
         tools: Array.isArray(cfg.tools) ? (cfg.tools as string[]) : [],
