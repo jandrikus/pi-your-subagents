@@ -1,0 +1,420 @@
+/**
+ * Subagent runner — spawns a pi child process, parses JSON events,
+ * tracks progress, renders a live TUI widget, and returns results.
+ *
+ * Parameterized by SubagentConfig so one runner serves all subagent types.
+ */
+
+import { spawn } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
+import { Box, Text } from "@earendil-works/pi-tui";
+
+import type { SubagentConfig } from "./config";
+import {
+  buildSubagentArgs,
+  TASK_INLINE_LIMIT,
+} from "./config";
+import {
+  throttle,
+  formatTokens,
+  formatDuration,
+  formatContextUsage,
+  formatUsageStats,
+  formatToolPreview,
+  extractTextFromContent,
+  buildSubagentSummary,
+} from "./utils";
+
+// ── Constants ──────────────────────────────────────────────────────────
+
+const UPDATE_THROTTLE_MS = 150;
+const ACTIVITY_TIMEOUT_MS = 600_000; // 10 minutes — generous for retries
+
+// ── Types ──────────────────────────────────────────────────────────────
+
+export interface SubagentProgress {
+  status: "pending" | "running" | "completed" | "failed";
+  recentTools: Array<{ tool: string; args: string; toolCallId?: string; status: "running" | "done" }>;
+  toolCount: number;
+  tokens: number;
+  contextWindow?: number;
+  durationMs: number;
+  lastMessage: string;
+  error?: string;
+}
+
+export interface SubagentResult {
+  task: string;
+  exitCode: number;
+  messages: any[];
+  stderr: string;
+  usage: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    cost: number;
+    contextTokens: number;
+    contextWindow?: number;
+    turns: number;
+  };
+  model?: string;
+  stopReason?: string;
+  errorMessage?: string;
+  progress: SubagentProgress;
+}
+
+// ── Pi Binary Resolution ─────────────────────────────────────────────
+
+function resolvePiBinary(): { command: string; baseArgs: string[] } {
+  const currentScript = process.argv[1];
+  const isBunVirtual = currentScript?.startsWith("/$bunfs/root/");
+
+  // Only use process.argv[1] if it looks like pi itself (not a test runner,
+  // vitest worker, tsx wrapper, etc.). Otherwise fall back to the `pi` CLI.
+  const isTestRunner =
+    currentScript?.includes("vitest") ||
+    currentScript?.includes("node_modules") ||
+    false;
+
+  if (currentScript && !isBunVirtual && !isTestRunner && fs.existsSync(currentScript)) {
+    try {
+      const realEntry = fs.realpathSync(currentScript);
+      if (/\.(?:mjs|cjs|js)$/i.test(realEntry)) {
+        return { command: process.execPath, baseArgs: [realEntry] };
+      }
+    } catch { /* ignore */ }
+  }
+
+  // If the parent process is a generic runtime (node/bun), use the `pi` CLI
+  const execName = path.basename(process.execPath).toLowerCase();
+  const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
+  if (!isGenericRuntime) {
+    return { command: process.execPath, baseArgs: [] };
+  }
+
+  return { command: "pi", baseArgs: [] };
+}
+
+// ── Run Subagent ──────────────────────────────────────────────────────
+
+export async function runSubagent(
+  config: SubagentConfig,
+  systemPrompt: string,
+  model: string | undefined,
+  task: string,
+  signal: AbortSignal | undefined,
+  cwd: string,
+  startTime: number,
+  ui: any,
+): Promise<{ result: SubagentResult; widgetId: string }> {
+  const result: SubagentResult = {
+    task,
+    exitCode: 0,
+    messages: [],
+    stderr: "",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+    progress: {
+      status: "running",
+      recentTools: [],
+      toolCount: 0,
+      tokens: 0,
+      durationMs: 0,
+      lastMessage: "",
+    },
+  };
+
+  const progress = result.progress;
+  const WIDGET_TOOL_LIMIT = 5;
+  let lastActivityTime = Date.now();
+  let activityCheckTimer: ReturnType<typeof setInterval> | undefined;
+
+  // ── Widget ──
+  const widgetId = `subagent-${config.name}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  let tuiRef: any = null;
+
+  try {
+    ui.setWidget(widgetId, (tui: any, theme: any) => {
+      tuiRef = tui;
+      return {
+        render: () => {
+          const duration = formatDuration(Date.now() - startTime);
+          const isRunning = progress.status === "running";
+          const isFailed = progress.status === "failed";
+          const staleMs = Date.now() - lastActivityTime;
+          const isStale = isRunning && staleMs > ACTIVITY_TIMEOUT_MS;
+          const icon = isStale ? "⚠" : isRunning ? "⟳" : isFailed ? "✗" : "✓";
+          const iconColor = isStale ? "error" : isRunning ? "warning" : isFailed ? "error" : "success";
+          const modelStr = result.model ? theme.fg("dim", ` (${result.model})`) : "";
+          const stats = isStale
+            ? `${progress.toolCount} tools · ${duration} · probably failed`
+            : `${progress.toolCount} tools · ${duration}`;
+          const box = new Box(1, 0, (t: string) => theme.bg("customMessageBg", t));
+
+          box.addChild(new Text(
+            `${theme.fg(iconColor, icon)} ${theme.fg("toolTitle", theme.bold(config.name))}${modelStr} — ${theme.fg(isStale ? "error" : "dim", stats)}`,
+            0, 0,
+          ));
+
+          const tools = progress.recentTools;
+          const toShow = tools.slice(-WIDGET_TOOL_LIMIT);
+          const skipped = tools.length - toShow.length;
+          if (skipped > 0) {
+            box.addChild(new Text(theme.fg("muted", `  … ${skipped} earlier`), 0, 0));
+          }
+          for (const t of toShow) {
+            if (t.status === "running") {
+              box.addChild(new Text(
+                `${theme.fg("warning", "▸")} ${theme.fg("muted", t.tool)}: ${theme.fg("dim", t.args)}`,
+                0, 0,
+              ));
+            } else {
+              box.addChild(new Text(`  ${theme.fg("muted", t.tool)}: ${theme.fg("dim", t.args)}`, 0, 0));
+            }
+          }
+
+          if (progress.lastMessage) {
+            const preview = progress.lastMessage.length > 100
+              ? progress.lastMessage.slice(0, 100) + "…"
+              : progress.lastMessage;
+            box.addChild(new Text(theme.fg("text", preview), 0, 0));
+          }
+
+          const usageParts: string[] = [];
+          if (result.usage.turns) usageParts.push(theme.fg("dim", `${result.usage.turns} turn${result.usage.turns !== 1 ? "s" : ""}`));
+          if (result.usage.input) usageParts.push(theme.fg("dim", `↑${formatTokens(result.usage.input)}`));
+          if (result.usage.output) usageParts.push(theme.fg("dim", `↓${formatTokens(result.usage.output)}`));
+          if (result.usage.cacheRead) usageParts.push(theme.fg("dim", `R${formatTokens(result.usage.cacheRead)}`));
+          if (result.usage.cacheWrite) usageParts.push(theme.fg("dim", `W${formatTokens(result.usage.cacheWrite)}`));
+          if (result.usage.cost) usageParts.push(theme.fg("dim", `$${result.usage.cost.toFixed(4)}`));
+          if (progress.tokens > 0) {
+            const ctxStr = formatContextUsage(progress.tokens, progress.contextWindow);
+            const pct = progress.contextWindow ? (progress.tokens / progress.contextWindow) * 100 : 0;
+            const ctxColor = pct > 90 ? "error" : pct > 70 ? "warning" : "dim";
+            usageParts.push(theme.fg(ctxColor, ctxStr));
+          }
+          if (usageParts.length) {
+            box.addChild(new Text(usageParts.join(" "), 0, 0));
+          }
+
+          if (progress.error) {
+            box.addChild(new Text(theme.fg("error", `Error: ${progress.error}`), 0, 0));
+          }
+
+          const width = process.stdout.columns || 80;
+          const lines = box.render(width);
+          lines.push("");
+          return lines;
+        },
+        invalidate: () => {},
+      };
+    });
+    ui.setStatus(config.name, ui.theme.fg("warning", `⟳ ${config.name}`));
+  } catch {
+    // ignore — no TUI
+  }
+
+  const fireUpdate = throttle(() => {
+    lastActivityTime = Date.now();
+    progress.durationMs = Date.now() - startTime;
+    if (tuiRef?.requestRender) tuiRef.requestRender();
+  }, UPDATE_THROTTLE_MS);
+
+  // ── Build args and spawn ──
+  const piBin = resolvePiBinary();
+  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `pi-subagent-${config.name}-`));
+  const promptPath = path.join(tempDir, "prompt.md");
+  await fs.promises.writeFile(promptPath, systemPrompt, { encoding: "utf-8", mode: 0o600 });
+
+  // Write task to temp file if too long
+  let taskPath: string | undefined;
+  if (task.length > TASK_INLINE_LIMIT) {
+    taskPath = path.join(tempDir, "task.md");
+    await fs.promises.writeFile(taskPath, `Task: ${task}`, { encoding: "utf-8", mode: 0o600 });
+  }
+
+  const args = buildSubagentArgs(config, promptPath, model, task, taskPath);
+  const spawnArgs = [piBin.command, ...piBin.baseArgs, ...args];
+
+  let wasAborted = false;
+
+  try {
+    const exitCode: number = await new Promise<number>((resolve) => {
+      const proc = spawn(spawnArgs[0], spawnArgs.slice(1), {
+        cwd,
+        shell: false,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      activityCheckTimer = setInterval(() => {
+        const elapsed = Date.now() - lastActivityTime;
+        if (elapsed > ACTIVITY_TIMEOUT_MS) {
+          progress.status = "failed";
+          progress.error = `No activity for ${Math.round(elapsed / 1000)}s — process appears stuck`;
+          proc.kill("SIGTERM");
+          setTimeout(() => !proc.killed && proc.kill("SIGKILL"), 3000);
+        }
+      }, 30_000);
+
+      let buf = "";
+      let stderrBuf = "";
+
+      const processLine = (line: string) => {
+        if (!line.trim()) return;
+        try {
+          const evt = JSON.parse(line) as any;
+          progress.durationMs = Date.now() - startTime;
+
+          if (evt.type === "tool_execution_start") {
+            progress.toolCount++;
+            progress.recentTools.push({
+              tool: evt.toolName,
+              args: formatToolPreview(evt.toolName, evt.args || {}),
+              toolCallId: evt.toolCallId,
+              status: "running",
+            });
+            if (progress.recentTools.length > 20) progress.recentTools = progress.recentTools.slice(-20);
+            fireUpdate();
+          }
+
+          if (evt.type === "tool_execution_update") {
+            const hit = evt.toolCallId
+              ? progress.recentTools.find((t) => t.toolCallId === evt.toolCallId)
+              : undefined;
+            if (hit && evt.args) hit.args = formatToolPreview(evt.toolName, evt.args);
+            fireUpdate();
+          }
+
+          if (evt.type === "tool_execution_end") {
+            const hit = evt.toolCallId
+              ? progress.recentTools.find((t) => t.toolCallId === evt.toolCallId)
+              : undefined;
+            if (hit) hit.status = "done";
+            fireUpdate();
+          }
+
+          if (evt.type === "tool_result_end") fireUpdate();
+
+          if (evt.type === "message_end" && evt.message) {
+            const msg = evt.message;
+            result.messages.push(msg);
+
+            if (msg.role === "assistant") {
+              result.usage.turns++;
+              const u = msg.usage;
+              if (u) {
+                result.usage.input += u.input || 0;
+                result.usage.output += u.output || 0;
+                result.usage.cacheRead += u.cacheRead || 0;
+                result.usage.cacheWrite += u.cacheWrite || 0;
+                result.usage.cost += u.cost?.total || 0;
+                progress.tokens = (u as any).totalTokens ||
+                  (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+                result.usage.contextTokens = progress.tokens;
+              }
+              if (!result.model && msg.model) result.model = msg.model;
+              if (msg.stopReason) result.stopReason = msg.stopReason;
+              if (msg.errorMessage) {
+                result.errorMessage = msg.errorMessage;
+                progress.error = msg.errorMessage;
+              }
+
+              const text = extractTextFromContent(msg.content);
+              if (text) {
+                const proseLines: string[] = [];
+                let inCodeBlock = false;
+                for (const line of text.split("\n")) {
+                  if (line.trimStart().startsWith("```")) { inCodeBlock = !inCodeBlock; continue; }
+                  if (!inCodeBlock && line.trim()) proseLines.push(line.trim());
+                }
+                if (proseLines.length > 0) progress.lastMessage = proseLines.slice(0, 3).join(" ");
+              }
+            }
+            fireUpdate();
+          }
+        } catch { /* non-JSON lines */ }
+      };
+
+      proc.stdout.on("data", (d: Buffer) => {
+        buf += d.toString();
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        lines.forEach(processLine);
+      });
+
+      proc.stderr.on("data", (d: Buffer) => {
+        stderrBuf += d.toString();
+      });
+
+      const done = (code: number | null) => {
+        if (activityCheckTimer) { clearInterval(activityCheckTimer); activityCheckTimer = undefined; }
+        if (buf.trim()) processLine(buf);
+        result.stderr = stderrBuf
+          .split("\n")
+          .filter((line: string) => !line.includes("[dashboard]"))
+          .join("\n")
+          .trim();
+        if (result.stderr) progress.error = result.stderr;
+        resolve(code ?? 1);
+      };
+
+      proc.on("close", done);
+      proc.on("error", () => {
+        if (activityCheckTimer) { clearInterval(activityCheckTimer); activityCheckTimer = undefined; }
+        resolve(1);
+      });
+
+      if (signal) {
+        const kill = () => {
+          wasAborted = true;
+          proc.kill("SIGTERM");
+          setTimeout(() => !proc.killed && proc.kill("SIGKILL"), 3000);
+        };
+        if (signal.aborted) kill();
+        else signal.addEventListener("abort", kill, { once: true });
+      }
+    });
+
+    if (wasAborted) throw new Error("Subagent was aborted");
+    result.exitCode = exitCode;
+    progress.status = exitCode === 0 && !progress.error ? "completed" : "failed";
+    progress.durationMs = Date.now() - startTime;
+
+    // Truncate large output
+    const lastText = progress.lastMessage;
+    if (lastText.length > DEFAULT_MAX_BYTES) {
+      const truncation = truncateHead(lastText, {
+        maxLines: DEFAULT_MAX_LINES,
+        maxBytes: DEFAULT_MAX_BYTES,
+      });
+      if (truncation.truncated) {
+        for (let i = result.messages.length - 1; i >= 0; i--) {
+          const msg = result.messages[i];
+          if (msg.role === "assistant") {
+            for (const part of msg.content) {
+              if (part.type === "text") { part.text = truncation.content; break; }
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    return { result, widgetId };
+  } finally {
+    if (activityCheckTimer) clearInterval(activityCheckTimer);
+    try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ok */ }
+    // Clean up TUI widget and status — subagent is done (completed, failed, or aborted).
+    // Skip cleanup if user pressed Stop (widget should stay visible).
+    try {
+      if (!wasAborted) {
+        if (widgetId) ui.setWidget(widgetId, undefined as any);
+        ui.setStatus(config.name, undefined as any);
+      }
+    } catch { /* ignore — no TUI, or already disposed */ }
+  }
+}
