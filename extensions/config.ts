@@ -244,7 +244,7 @@ export function assembleTask(config: SubagentConfig, params: Record<string, stri
     if (value) {
       if (task.includes(placeholder)) {
         // Replace placeholder in template with actual value
-        task = task.replace(placeholder, value);
+        task = task.split(placeholder).join(value);
       } else {
         // Param not in template — append with label from description
         const label = p.description.split(".")[0];

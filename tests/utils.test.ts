@@ -502,15 +502,45 @@ describe("buildScoutSummary", () => {
       expect(summary).toContain("Error: something broke");
     });
 
-    it("prefers errorMessage over stderr", () => {
+    it("prefers errorMessage over both stderr and progress.error", () => {
       const result = makeScoutResult({
         exitCode: 1,
         errorMessage: "explicit error",
         stderr: "raw stderr",
+        progress: {
+          status: "failed",
+          recentTools: [],
+          toolCount: 0,
+          tokens: 0,
+          durationMs: 0,
+          lastMessage: "",
+          error: "progress error",
+        },
       });
 
       const summary = buildScoutSummary(result, "./x", "y");
       expect(summary).toContain("Error: explicit error");
+      expect(summary).not.toContain("raw stderr");
+      expect(summary).not.toContain("progress error");
+    });
+
+    it("prefers progress.error over stderr when no errorMessage", () => {
+      const result = makeScoutResult({
+        exitCode: 1,
+        stderr: "raw stderr",
+        progress: {
+          status: "failed",
+          recentTools: [],
+          toolCount: 0,
+          tokens: 0,
+          durationMs: 0,
+          lastMessage: "",
+          error: "progress error",
+        },
+      });
+
+      const summary = buildScoutSummary(result, "./x", "y");
+      expect(summary).toContain("Error: progress error");
       expect(summary).not.toContain("raw stderr");
     });
 

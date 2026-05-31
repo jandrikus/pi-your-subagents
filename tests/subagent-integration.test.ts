@@ -26,6 +26,7 @@ import {
 import { getModel } from "@earendil-works/pi-ai";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { extractTextFromContent } from "../extensions/utils";
 
 const TEST_MODEL_PROVIDER = "xiaomi-token-plan-ams";
 const TEST_MODEL_ID = "mimo-v2.5";
@@ -36,18 +37,6 @@ function findCustomMessages(messages: any[], customType: string): any[] {
   return messages.filter(
     (m: any) => m.role === "custom" && m.customType === customType,
   );
-}
-
-function extractText(content: any): string {
-  if (!content) return "";
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) {
-    return content
-      .filter((c: any) => c.type === "text")
-      .map((c: any) => c.text)
-      .join("\n");
-  }
-  return "";
 }
 
 // ── Test ─────────────────────────────────────────────────────────────
@@ -145,13 +134,13 @@ describe("subagent result injection into parent messages", () => {
         "Expected at least one subagent-result custom_message in parent session messages",
       ).toBeGreaterThan(0);
 
-      const subagentContent = extractText(subagentMessages[0].content);
+      const subagentContent = extractTextFromContent(subagentMessages[0].content);
       expect(subagentContent.length).toBeGreaterThan(50);
 
       // The LLM should have received the subagent result and acknowledged it
       const lastAssistant = [...allMessages].reverse().find((m: any) => m.role === "assistant") as any;
       if (lastAssistant) {
-        const assistantText = extractText(lastAssistant.content);
+        const assistantText = extractTextFromContent(lastAssistant.content);
         expect(typeof assistantText).toBe("string");
         expect(assistantText.length).toBeGreaterThan(0);
       }

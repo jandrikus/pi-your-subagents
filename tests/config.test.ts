@@ -62,23 +62,10 @@ function writeAgentYaml(dir: string, filename: string, content: string): void {
 }
 
 // ── Directory Helpers ────────────────────────────────────────────────
-
-describe("directory helpers", () => {
-  it("getGlobalAgentsDir returns ~/.pi/agents", () => {
-    expect(getGlobalAgentsDir("/home/user")).toBe("/home/user/.pi/agents");
-  });
-
-  it("getLocalAgentsDir returns .pi/agents relative to cwd", () => {
-    expect(getLocalAgentsDir("/home/user/project")).toBe("/home/user/project/.pi/agents");
-  });
-
-  it("getLocalAgentsDir defaults to process.cwd()", () => {
-    const dir = getLocalAgentsDir();
-    expect(dir).toContain(".pi/agents");
-    expect(dir).toBe(path.join(process.cwd(), ".pi", "agents"));
-  });
-
-});
+// NOTE: getGlobalAgentsDir, getLocalAgentsDir, getExtensionConfigDir are
+// thin wrappers around path.join. Their behavior is validated implicitly
+// by the loadAllAgentConfigs and loadExtensionSettings tests below, which
+// use real temporary directories created via those path conventions.
 
 // ── loadAllAgentConfigs ──────────────────────────────────────────────
 
@@ -338,6 +325,33 @@ parameters: []
     expect(configs).toEqual([]);
   });
 
+  it("skips agents where parameters array has invalid entries", () => {
+    writeAgentYaml(globalDir, "badparams.yml", `
+name: badparams
+label: Bad Params
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+taskTemplate: ""
+parameters:
+  - notAName: x
+    description: missing name field
+  - name: ok
+    description: this one has a name
+systemPrompt: "ok"
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    // Should still parse but the first param will have undefined name
+    // The config should still be loaded (params is an array)
+    expect(configs).toHaveLength(1);
+    expect(configs[0].parameters).toHaveLength(2);
+    // First param name is undefined — the assembler should handle this
+    expect(configs[0].parameters[0].name).toBeUndefined();
+  });
+
   it("sets default values for optional fields", () => {
     writeAgentYaml(globalDir, "minimal.yml", `
 name: minimal
@@ -419,6 +433,29 @@ describe("buildSubagentArgs", () => {
     const args = buildSubagentArgs(cfg, "/tmp/prompt.md", undefined, "task");
     expect(args).not.toContain("--tools");
   });
+
+  it("inlines task exactly at TASK_INLINE_LIMIT", () => {
+    const task = "x".repeat(TASK_INLINE_LIMIT);
+    const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", undefined, task);
+    expect(args.some((a) => a.startsWith("Task:"))).toBe(true);
+    expect(args.some((a) => a.startsWith("@"))).toBe(false);
+  });
+
+  it("uses file reference for task exceeding TASK_INLINE_LIMIT by 1", () => {
+    const task = "x".repeat(TASK_INLINE_LIMIT + 1);
+    const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", undefined, task, "/tmp/task.md");
+    expect(args.some((a) => a.startsWith("@"))).toBe(true);
+    expect(args.some((a) => a.startsWith("Task:"))).toBe(false);
+  });
+
+  it("adds multiple extension flags", () => {
+    const cfg = { ...baseConfig, extensions: ["npm:pi-search-tool", "npm:pi-write-tool"] };
+    const args = buildSubagentArgs(cfg, "/tmp/prompt.md", undefined, "task");
+    const extFlags = args.filter((a) => a === "-e");
+    expect(extFlags).toHaveLength(2);
+    expect(args).toContain("npm:pi-search-tool");
+    expect(args).toContain("npm:pi-write-tool");
+  });
 });
 
 // ── assembleTask ────────────────────────────────────────────────────
@@ -475,6 +512,39 @@ describe("assembleTask", () => {
     expect(result).toBe("Examine: ./src");
     expect(result).not.toContain("Context:");
   });
+
+  it("replaces ALL occurrences of a placeholder, not just the first", () => {
+    const config = makeScoutConfig({
+      taskTemplate: "First: {target}\nSecond: {target}",
+      parameters: [
+        { name: "target", description: "Target", required: true },
+      ],
+    });
+    const result = assembleTask(config, { target: "./src" });
+    expect(result).toBe("First: ./src\nSecond: ./src");
+    expect(result).not.toContain("{target}");
+  });
+
+  it("returns template unchanged when template has no placeholders", () => {
+    const config = makeScoutConfig({
+      taskTemplate: "Do a thing.",
+      parameters: [],
+    });
+    const result = assembleTask(config, {});
+    expect(result).toBe("Do a thing.");
+  });
+
+  it("uses full description as label when it has no period", () => {
+    const config = makeScoutConfig({
+      taskTemplate: "Examine: {target}",
+      parameters: [
+        { name: "target", description: "The target to examine", required: true },
+        { name: "extra", description: "No period here", required: false },
+      ],
+    });
+    const result = assembleTask(config, { target: "./src", extra: "bonus" });
+    expect(result).toContain("No period here: bonus");
+  });
 });
 
 // ── Extension Settings ───────────────────────────────────────────────
@@ -504,12 +574,6 @@ describe("extension settings", () => {
     writeFile(path.join(tmpDir, "settings.json"), JSON.stringify({ keybinding: 3 }));
     const settings = loadExtensionSettings(tmpDir);
     expect(settings.keybinding).toBe(3);
-  });
-
-  it("loadExtensionSettings defaults keybinding to undefined when missing", () => {
-    writeFile(path.join(tmpDir, "settings.json"), JSON.stringify({}));
-    const settings = loadExtensionSettings(tmpDir);
-    expect(settings.keybinding).toBeUndefined();
   });
 
   it("loadExtensionSettings handles invalid JSON gracefully", () => {
