@@ -26,13 +26,35 @@ import {
   formatUsageStats,
   formatToolPreview,
   extractTextFromContent,
-  buildSubagentSummary,
 } from "./utils";
 
 // ── Constants ──────────────────────────────────────────────────────────
 
 const UPDATE_THROTTLE_MS = 150;
 const ACTIVITY_TIMEOUT_MS = 600_000; // 10 minutes — generous for retries
+
+// ── Rate limit / retry ──────────────────────────────────────────
+
+const MAX_RETRIES = 2; // 3 total attempts
+const BASE_BACKOFF_MS = 2000; // start at 2s
+const MAX_BACKOFF_MS = 8000; // cap at 8s
+
+async function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, ms);
+    if (signal) {
+      signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(new Error("Aborted during sleep"));
+      }, { once: true });
+    }
+  });
+}
+
+function isRateLimitError(stderr: string, errorMessage?: string): boolean {
+  const haystack = (stderr + " " + (errorMessage || "")).toLowerCase();
+  return /429|too many requests|rate limit|ratelimiterror|quota.*exhausted/i.test(haystack);
+}
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -131,7 +153,6 @@ export async function runSubagent(
   const progress = result.progress;
   const WIDGET_TOOL_LIMIT = 5;
   let lastActivityTime = Date.now();
-  let activityCheckTimer: ReturnType<typeof setInterval> | undefined;
 
   // ── Widget ──
   const widgetId = `subagent-${config.name}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -224,197 +245,283 @@ export async function runSubagent(
     if (tuiRef?.requestRender) tuiRef.requestRender();
   }, UPDATE_THROTTLE_MS);
 
-  // ── Build args and spawn ──
-  const piBin = resolvePiBinary();
-  const tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `pi-subagent-${config.name}-`));
-  const promptPath = path.join(tempDir, "prompt.md");
-  await fs.promises.writeFile(promptPath, systemPrompt, { encoding: "utf-8", mode: 0o600 });
+  // ── Retry loop — re-spawn on rate-limit errors ───────────────
+  let wasAborted = false;
+  let lastError = "";
 
-  // Write task to temp file if too long
-  let taskPath: string | undefined;
-  if (task.length > TASK_INLINE_LIMIT) {
-    taskPath = path.join(tempDir, "task.md");
-    await fs.promises.writeFile(taskPath, `Task: ${task}`, { encoding: "utf-8", mode: 0o600 });
+  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    if (signal?.aborted) { wasAborted = true; break; }
+
+    // ── Backoff before retry ──
+    if (attempt > 0) {
+      const delayMs = Math.min(
+        BASE_BACKOFF_MS * Math.pow(2, attempt - 1),
+        MAX_BACKOFF_MS,
+      ) + Math.random() * 1000;
+
+      progress.lastMessage = `Rate limited — retrying in ${Math.round(delayMs / 1000)}s (attempt ${attempt + 1}/${MAX_RETRIES + 1})`;
+      fireUpdate();
+
+      try {
+        await sleep(delayMs, signal);
+      } catch {
+        wasAborted = true;
+        break;
+      }
+
+      // Reset per-attempt fields (keep accumulated usage)
+      result.exitCode = 0;
+      result.messages = [];
+      result.stderr = "";
+      result.errorMessage = undefined;
+      result.stopReason = undefined;
+      result.model = undefined;
+      progress.error = undefined;
+      progress.recentTools = [];
+      progress.toolCount = 0;
+      progress.lastMessage = "";
+      progress.status = "running";
+      lastActivityTime = Date.now();
+    }
+
+    // ── Build args and spawn ──
+    const piBin = resolvePiBinary();
+    let tempDir: string | undefined;
+
+    try {
+      tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `pi-subagent-${config.name}-`));
+      const promptPath = path.join(tempDir, "prompt.md");
+      await fs.promises.writeFile(promptPath, systemPrompt, { encoding: "utf-8", mode: 0o600 });
+
+      let taskPath: string | undefined;
+      if (task.length > TASK_INLINE_LIMIT) {
+        taskPath = path.join(tempDir, "task.md");
+        await fs.promises.writeFile(taskPath, `Task: ${task}`, { encoding: "utf-8", mode: 0o600 });
+      }
+
+      const args = buildSubagentArgs(config, promptPath, model, task, taskPath);
+      const spawnArgs = [piBin.command, ...piBin.baseArgs, ...args];
+
+      let attemptAborted = false;
+      let activityCheckTimer: ReturnType<typeof setInterval> | undefined;
+
+      const exitCode: number = await new Promise<number>((resolve) => {
+        const proc = spawn(spawnArgs[0], spawnArgs.slice(1), {
+          cwd,
+          shell: false,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+
+        activityCheckTimer = setInterval(() => {
+          const elapsed = Date.now() - lastActivityTime;
+          if (elapsed > ACTIVITY_TIMEOUT_MS) {
+            progress.status = "failed";
+            progress.error = `No activity for ${Math.round(elapsed / 1000)}s — process appears stuck`;
+            proc.kill("SIGTERM");
+            setTimeout(() => !proc.killed && proc.kill("SIGKILL"), 3000);
+          }
+        }, 30_000);
+
+        let buf = "";
+        let stderrBuf = "";
+
+        const processLine = (line: string) => {
+          if (!line.trim()) return;
+          try {
+            const evt = JSON.parse(line) as any;
+            progress.durationMs = Date.now() - startTime;
+
+            if (evt.type === "tool_execution_start") {
+              progress.toolCount++;
+              progress.recentTools.push({
+                tool: evt.toolName,
+                args: formatToolPreview(evt.toolName, evt.args || {}),
+                toolCallId: evt.toolCallId,
+                status: "running",
+              });
+              if (progress.recentTools.length > 20) progress.recentTools = progress.recentTools.slice(-20);
+              fireUpdate();
+            }
+
+            if (evt.type === "tool_execution_update") {
+              const hit = evt.toolCallId
+                ? progress.recentTools.find((t) => t.toolCallId === evt.toolCallId)
+                : undefined;
+              if (hit && evt.args) hit.args = formatToolPreview(evt.toolName, evt.args);
+              fireUpdate();
+            }
+
+            if (evt.type === "tool_execution_end") {
+              const hit = evt.toolCallId
+                ? progress.recentTools.find((t) => t.toolCallId === evt.toolCallId)
+                : undefined;
+              if (hit) hit.status = "done";
+              fireUpdate();
+            }
+
+            if (evt.type === "tool_result_end") fireUpdate();
+
+            if (evt.type === "message_end" && evt.message) {
+              const msg = evt.message;
+              result.messages.push(msg);
+
+              if (msg.role === "assistant") {
+                result.usage.turns++;
+                const u = msg.usage;
+                if (u) {
+                  result.usage.input += u.input || 0;
+                  result.usage.output += u.output || 0;
+                  result.usage.cacheRead += u.cacheRead || 0;
+                  result.usage.cacheWrite += u.cacheWrite || 0;
+                  result.usage.cost += u.cost?.total || 0;
+                  progress.tokens = (u as any).totalTokens ||
+                    (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
+                  result.usage.contextTokens = progress.tokens;
+                }
+                if (!result.model && msg.model) result.model = msg.model;
+                if (msg.stopReason) result.stopReason = msg.stopReason;
+                if (msg.errorMessage) {
+                  result.errorMessage = msg.errorMessage;
+                  progress.error = msg.errorMessage;
+                }
+
+                const text = extractTextFromContent(msg.content);
+                if (text) {
+                  const proseLines: string[] = [];
+                  let inCodeBlock = false;
+                  for (const line of text.split("\n")) {
+                    if (line.trimStart().startsWith("```")) { inCodeBlock = !inCodeBlock; continue; }
+                    if (!inCodeBlock && line.trim()) proseLines.push(line.trim());
+                  }
+                  if (proseLines.length > 0) progress.lastMessage = proseLines.slice(0, 3).join(" ");
+                }
+              }
+              fireUpdate();
+            }
+          } catch { /* non-JSON lines */ }
+        };
+
+        proc.stdout.on("data", (d: Buffer) => {
+          buf += d.toString();
+          const lines = buf.split("\n");
+          buf = lines.pop() || "";
+          lines.forEach(processLine);
+        });
+
+        proc.stderr.on("data", (d: Buffer) => {
+          stderrBuf += d.toString();
+          // Early detection: if stderr shows a rate-limit error, kill the
+          // process immediately so we can retry sooner rather than waiting
+          // for it to fail naturally.
+          if (!attemptAborted && isRateLimitError(stderrBuf)) {
+            progress.lastMessage = "Hit rate limit — restarting soon";
+            fireUpdate();
+            proc.kill("SIGTERM");
+            setTimeout(() => !proc.killed && proc.kill("SIGKILL"), 3000);
+          }
+        });
+
+        const done = (code: number | null) => {
+          if (activityCheckTimer) { clearInterval(activityCheckTimer); activityCheckTimer = undefined; }
+          if (buf.trim()) processLine(buf);
+          result.stderr = stderrBuf
+            .split("\n")
+            .filter((line: string) => !line.includes("[dashboard]"))
+            .join("\n")
+            .trim();
+          if (result.stderr) progress.error = result.stderr;
+          resolve(code ?? 1);
+        };
+
+        proc.on("close", done);
+        proc.on("error", () => {
+          if (activityCheckTimer) { clearInterval(activityCheckTimer); activityCheckTimer = undefined; }
+          resolve(1);
+        });
+
+        if (signal) {
+          const kill = () => {
+            attemptAborted = true;
+            wasAborted = true;
+            proc.kill("SIGTERM");
+            setTimeout(() => !proc.killed && proc.kill("SIGKILL"), 3000);
+          };
+          if (signal.aborted) kill();
+          else signal.addEventListener("abort", kill, { once: true });
+        }
+      });
+
+      if (activityCheckTimer) clearInterval(activityCheckTimer);
+
+      if (attemptAborted) throw new Error("Subagent was aborted");
+
+      result.exitCode = exitCode;
+
+      // ── Success? ──
+      if (exitCode === 0 && !isRateLimitError(result.stderr, result.errorMessage)) {
+        break; // done — success
+      }
+
+      // ── Rate limit? Retry ──
+      if (isRateLimitError(result.stderr, result.errorMessage) && attempt < MAX_RETRIES) {
+        lastError = result.stderr || result.errorMessage || "rate limit";
+        continue; // retry next attempt
+      }
+
+      // Non-rate-limit error, or out of retries — stop
+      break;
+
+    } catch (err) {
+      if (err instanceof Error && err.message === "Subagent was aborted") {
+        wasAborted = true;
+        break;
+      }
+      // Re-throw unexpected errors
+      result.exitCode = 1;
+      result.stderr = err instanceof Error ? err.message : String(err);
+      progress.error = result.stderr;
+      break;
+    } finally {
+      if (tempDir) {
+        try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ok */ }
+      }
+    }
   }
 
-  const args = buildSubagentArgs(config, promptPath, model, task, taskPath);
-  const spawnArgs = [piBin.command, ...piBin.baseArgs, ...args];
+  // ── Final status ──────────────────────────────────────────────
+  if (wasAborted) throw new Error("Subagent was aborted");
 
-  let wasAborted = false;
+  progress.status = result.exitCode === 0 && !progress.error ? "completed" : "failed";
+  progress.durationMs = Date.now() - startTime;
 
-  try {
-    const exitCode: number = await new Promise<number>((resolve) => {
-      const proc = spawn(spawnArgs[0], spawnArgs.slice(1), {
-        cwd,
-        shell: false,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-
-      activityCheckTimer = setInterval(() => {
-        const elapsed = Date.now() - lastActivityTime;
-        if (elapsed > ACTIVITY_TIMEOUT_MS) {
-          progress.status = "failed";
-          progress.error = `No activity for ${Math.round(elapsed / 1000)}s — process appears stuck`;
-          proc.kill("SIGTERM");
-          setTimeout(() => !proc.killed && proc.kill("SIGKILL"), 3000);
-        }
-      }, 30_000);
-
-      let buf = "";
-      let stderrBuf = "";
-
-      const processLine = (line: string) => {
-        if (!line.trim()) return;
-        try {
-          const evt = JSON.parse(line) as any;
-          progress.durationMs = Date.now() - startTime;
-
-          if (evt.type === "tool_execution_start") {
-            progress.toolCount++;
-            progress.recentTools.push({
-              tool: evt.toolName,
-              args: formatToolPreview(evt.toolName, evt.args || {}),
-              toolCallId: evt.toolCallId,
-              status: "running",
-            });
-            if (progress.recentTools.length > 20) progress.recentTools = progress.recentTools.slice(-20);
-            fireUpdate();
-          }
-
-          if (evt.type === "tool_execution_update") {
-            const hit = evt.toolCallId
-              ? progress.recentTools.find((t) => t.toolCallId === evt.toolCallId)
-              : undefined;
-            if (hit && evt.args) hit.args = formatToolPreview(evt.toolName, evt.args);
-            fireUpdate();
-          }
-
-          if (evt.type === "tool_execution_end") {
-            const hit = evt.toolCallId
-              ? progress.recentTools.find((t) => t.toolCallId === evt.toolCallId)
-              : undefined;
-            if (hit) hit.status = "done";
-            fireUpdate();
-          }
-
-          if (evt.type === "tool_result_end") fireUpdate();
-
-          if (evt.type === "message_end" && evt.message) {
-            const msg = evt.message;
-            result.messages.push(msg);
-
-            if (msg.role === "assistant") {
-              result.usage.turns++;
-              const u = msg.usage;
-              if (u) {
-                result.usage.input += u.input || 0;
-                result.usage.output += u.output || 0;
-                result.usage.cacheRead += u.cacheRead || 0;
-                result.usage.cacheWrite += u.cacheWrite || 0;
-                result.usage.cost += u.cost?.total || 0;
-                progress.tokens = (u as any).totalTokens ||
-                  (u.input || 0) + (u.output || 0) + (u.cacheRead || 0) + (u.cacheWrite || 0);
-                result.usage.contextTokens = progress.tokens;
-              }
-              if (!result.model && msg.model) result.model = msg.model;
-              if (msg.stopReason) result.stopReason = msg.stopReason;
-              if (msg.errorMessage) {
-                result.errorMessage = msg.errorMessage;
-                progress.error = msg.errorMessage;
-              }
-
-              const text = extractTextFromContent(msg.content);
-              if (text) {
-                const proseLines: string[] = [];
-                let inCodeBlock = false;
-                for (const line of text.split("\n")) {
-                  if (line.trimStart().startsWith("```")) { inCodeBlock = !inCodeBlock; continue; }
-                  if (!inCodeBlock && line.trim()) proseLines.push(line.trim());
-                }
-                if (proseLines.length > 0) progress.lastMessage = proseLines.slice(0, 3).join(" ");
-              }
-            }
-            fireUpdate();
-          }
-        } catch { /* non-JSON lines */ }
-      };
-
-      proc.stdout.on("data", (d: Buffer) => {
-        buf += d.toString();
-        const lines = buf.split("\n");
-        buf = lines.pop() || "";
-        lines.forEach(processLine);
-      });
-
-      proc.stderr.on("data", (d: Buffer) => {
-        stderrBuf += d.toString();
-      });
-
-      const done = (code: number | null) => {
-        if (activityCheckTimer) { clearInterval(activityCheckTimer); activityCheckTimer = undefined; }
-        if (buf.trim()) processLine(buf);
-        result.stderr = stderrBuf
-          .split("\n")
-          .filter((line: string) => !line.includes("[dashboard]"))
-          .join("\n")
-          .trim();
-        if (result.stderr) progress.error = result.stderr;
-        resolve(code ?? 1);
-      };
-
-      proc.on("close", done);
-      proc.on("error", () => {
-        if (activityCheckTimer) { clearInterval(activityCheckTimer); activityCheckTimer = undefined; }
-        resolve(1);
-      });
-
-      if (signal) {
-        const kill = () => {
-          wasAborted = true;
-          proc.kill("SIGTERM");
-          setTimeout(() => !proc.killed && proc.kill("SIGKILL"), 3000);
-        };
-        if (signal.aborted) kill();
-        else signal.addEventListener("abort", kill, { once: true });
-      }
+  // Truncate large output
+  const lastText = progress.lastMessage;
+  if (lastText.length > DEFAULT_MAX_BYTES) {
+    const truncation = truncateHead(lastText, {
+      maxLines: DEFAULT_MAX_LINES,
+      maxBytes: DEFAULT_MAX_BYTES,
     });
-
-    if (wasAborted) throw new Error("Subagent was aborted");
-    result.exitCode = exitCode;
-    progress.status = exitCode === 0 && !progress.error ? "completed" : "failed";
-    progress.durationMs = Date.now() - startTime;
-
-    // Truncate large output
-    const lastText = progress.lastMessage;
-    if (lastText.length > DEFAULT_MAX_BYTES) {
-      const truncation = truncateHead(lastText, {
-        maxLines: DEFAULT_MAX_LINES,
-        maxBytes: DEFAULT_MAX_BYTES,
-      });
-      if (truncation.truncated) {
-        for (let i = result.messages.length - 1; i >= 0; i--) {
-          const msg = result.messages[i];
-          if (msg.role === "assistant") {
-            for (const part of msg.content) {
-              if (part.type === "text") { part.text = truncation.content; break; }
-            }
-            break;
+    if (truncation.truncated) {
+      for (let i = result.messages.length - 1; i >= 0; i--) {
+        const msg = result.messages[i];
+        if (msg.role === "assistant") {
+          for (const part of msg.content) {
+            if (part.type === "text") { part.text = truncation.content; break; }
           }
+          break;
         }
       }
     }
-
-    return { result, widgetId };
-  } finally {
-    if (activityCheckTimer) clearInterval(activityCheckTimer);
-    try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* ok */ }
-    // Clean up TUI widget and status — subagent is done (completed, failed, or aborted).
-    // Skip cleanup if user pressed Stop (widget should stay visible).
-    try {
-      if (!wasAborted) {
-        if (widgetId) ui.setWidget(widgetId, undefined as any);
-        ui.setStatus(config.name, undefined as any);
-      }
-    } catch { /* ignore — no TUI, or already disposed */ }
   }
+
+  // Clean up TUI widget and status — subagent is done (completed, failed, or aborted).
+  // Skip cleanup if user pressed Stop (widget should stay visible).
+  try {
+    if (!wasAborted) {
+      if (widgetId) ui.setWidget(widgetId, undefined as any);
+      ui.setStatus(config.name, undefined as any);
+    }
+  } catch { /* ignore — no TUI, or already disposed */ }
+
+  return { result, widgetId };
 }
