@@ -66,6 +66,7 @@ interface SubagentDetails {
   result?: SubagentResult;
   status?: "started" | "running" | "completed" | "failed";
   error?: string;
+  label?: string;
 }
 
 // ── Global State ──────────────────────────────────────────────────────
@@ -106,7 +107,7 @@ export default function (pi: ExtensionAPI) {
     const mdTheme = getMarkdownTheme();
     const isError = details?.result?.exitCode !== 0;
     const icon = isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
-    const agentLabel = (message as any)._agentLabel || "subagent";
+    const agentLabel = details?.label || "subagent";
     let text = `${icon} ${theme.fg("toolTitle", theme.bold(agentLabel))} ${theme.fg("accent", isError ? "failed" : "completed")}`;
 
     if (details?.result?.usage) {
@@ -211,9 +212,9 @@ export default function (pi: ExtensionAPI) {
                 scope,
                 result,
                 status: isError ? "failed" : "completed",
+                label: config.label,
               } as SubagentDetails,
-              _agentLabel: config.label,
-            } as any, { deliverAs: "followUp", triggerTurn: true });
+            }, { deliverAs: "followUp", triggerTurn: true });
           } catch (err) {
             const entry = activeSubagents.get(subagentId);
             if (entry?.stopped) return;
@@ -222,9 +223,8 @@ export default function (pi: ExtensionAPI) {
               customType: "subagent-result",
               content: `${config.label} failed: ${err instanceof Error ? err.message : String(err)}`,
               display: true,
-              details: { mode: "widget", task, scope, status: "failed" } as SubagentDetails,
-              _agentLabel: config.label,
-            } as any, { deliverAs: "followUp", triggerTurn: true });
+              details: { mode: "widget", task, scope, status: "failed", label: config.label } as SubagentDetails,
+            }, { deliverAs: "followUp", triggerTurn: true });
           } finally {
             activeSubagents.delete(subagentId);
           }
@@ -243,7 +243,7 @@ export default function (pi: ExtensionAPI) {
 
         return {
           content: [{ type: "text", text: statusLines.join("\n") }],
-          details: { mode: "widget", task, scope, status: "started" } as SubagentDetails,
+          details: { mode: "widget", task, scope, status: "started", label: config.label } as SubagentDetails,
         };
       },
 
@@ -252,7 +252,7 @@ export default function (pi: ExtensionAPI) {
         const scope = args.scope || args.context || "";
         const preview = target.length > 40 ? `${target.slice(0, 40)}...` : target;
 
-        let text = theme.fg("toolTitle", theme.bold(`${config.name} `));
+        let text = theme.fg("toolTitle", theme.bold(`${config.label} `));
         text += theme.fg("accent", preview);
         if (scope) text += theme.fg("muted", ` [${scope}]`);
 
@@ -266,6 +266,7 @@ export default function (pi: ExtensionAPI) {
 
       renderResult(result: any, { expanded }: any, theme: any) {
         const details = result.details as SubagentDetails | undefined;
+        const label = details?.label || config.label;
 
         if (!details) {
           const text = result.content?.[0];
@@ -279,7 +280,7 @@ export default function (pi: ExtensionAPI) {
 
           c.addChild(new Text(
             theme.fg("warning", "⟳ ") +
-              theme.fg("toolTitle", theme.bold(config.name)) +
+              theme.fg("toolTitle", theme.bold(label)) +
               theme.fg("accent", " — running in background"),
             0, 0,
           ));
@@ -289,7 +290,7 @@ export default function (pi: ExtensionAPI) {
 
           c.addChild(new Spacer(1));
           c.addChild(new Text(
-            theme.fg("warning", `Waiting for ${config.name} results — results will appear when complete.`),
+            theme.fg("warning", `Waiting for ${label} results — results will appear when complete.`),
             0, 0,
           ));
 
@@ -316,7 +317,7 @@ export default function (pi: ExtensionAPI) {
 
           const modelStr = r.model ? ` (${r.model})` : "";
           const stats = `${prog.toolCount} tools · ${formatDuration(prog.durationMs)}`;
-          let header = `${icon} ${theme.fg("toolTitle", theme.bold(config.name))}${theme.fg("dim", modelStr)} — ${theme.fg("dim", stats)}`;
+          let header = `${icon} ${theme.fg("toolTitle", theme.bold(label))}${theme.fg("dim", modelStr)} — ${theme.fg("dim", stats)}`;
           if (isError && r.stopReason) header += ` ${theme.fg("error", `[${r.stopReason}]`)}`;
           container.addChild(new Text(header, 0, 0));
 
@@ -374,7 +375,7 @@ export default function (pi: ExtensionAPI) {
         // Collapsed view
         const modelStr = r.model ? ` (${r.model})` : "";
         const stats = `${prog.toolCount} tools · ${formatDuration(prog.durationMs)}`;
-        let compact = `${icon} ${theme.fg("toolTitle", theme.bold(config.name))}${theme.fg("dim", modelStr)} — ${theme.fg("dim", stats)}`;
+        let compact = `${icon} ${theme.fg("toolTitle", theme.bold(label))}${theme.fg("dim", modelStr)} — ${theme.fg("dim", stats)}`;
         if (finalOutput) {
           const preview = finalOutput.split("\n").slice(0, 5).join("\n");
           compact += `\n${theme.fg("text", preview)}`;
