@@ -217,7 +217,16 @@ export default function (pi: ExtensionAPI) {
             }, { deliverAs: "followUp", triggerTurn: true });
           } catch (err) {
             const entry = activeSubagents.get(subagentId);
-            if (entry?.stopped) return;
+
+            if (entry?.stopped) {
+              pi.sendMessage({
+                customType: "subagent-result",
+                content: `The ${config.label} was stopped by the user.`,
+                display: true,
+                details: { mode: "widget", task, scope, status: "failed", label: config.label } as SubagentDetails,
+              }, { deliverAs: "followUp", triggerTurn: true });
+              return;
+            }
 
             pi.sendMessage({
               customType: "subagent-result",
