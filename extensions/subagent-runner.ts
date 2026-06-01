@@ -154,6 +154,12 @@ export async function runSubagent(
   const WIDGET_TOOL_LIMIT = 5;
   let lastActivityTime = Date.now();
 
+  // Streaming text state — tracks live text deltas and completed turns
+  // for the expanded widget view.
+  let streamingText = "";
+  const streamingTurns: Array<{ role: string; text: string; tools?: string[] }> = [];
+  let currentToolCalls: string[] = [];
+
   // ── Widget ──
   const widgetId = `subagent-${config.name}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   let tuiRef: any = null;
@@ -163,17 +169,21 @@ export async function runSubagent(
       tuiRef = tui;
       return {
         render: () => {
+          const expanded = ui.getToolsExpanded();
           const duration = formatDuration(Date.now() - startTime);
           const isRunning = progress.status === "running";
           const isFailed = progress.status === "failed";
           const staleMs = Date.now() - lastActivityTime;
           const isStale = isRunning && staleMs > ACTIVITY_TIMEOUT_MS;
-          const icon = isStale ? "⚠" : isRunning ? "⟳" : isFailed ? "✗" : "✓";
-          const iconColor = isStale ? "error" : isRunning ? "warning" : isFailed ? "error" : "success";
+          const isWaiting = isRunning && progress.toolCount === 0;
+          const icon = isStale ? "⚠" : isWaiting ? "⏳" : isRunning ? "⟳" : isFailed ? "✗" : "✓";
+          const iconColor = isStale ? "error" : isWaiting ? "dim" : isRunning ? "warning" : isFailed ? "error" : "success";
           const modelStr = result.model ? theme.fg("dim", ` (${result.model})`) : "";
           const stats = isStale
             ? `${progress.toolCount} tools · ${duration} · probably failed`
-            : `${progress.toolCount} tools · ${duration}`;
+            : isWaiting
+              ? `${progress.toolCount} tools · ${duration} · waiting for LLM…`
+              : `${progress.toolCount} tools · ${duration}`;
           const box = new Box(1, 0, (t: string) => theme.bg("customMessageBg", t));
 
           box.addChild(new Text(
@@ -181,30 +191,85 @@ export async function runSubagent(
             0, 0,
           ));
 
-          const tools = progress.recentTools;
-          const toShow = tools.slice(-WIDGET_TOOL_LIMIT);
-          const skipped = tools.length - toShow.length;
-          if (skipped > 0) {
-            box.addChild(new Text(theme.fg("muted", `  … ${skipped} earlier`), 0, 0));
-          }
-          for (const t of toShow) {
-            if (t.status === "running") {
-              box.addChild(new Text(
-                `${theme.fg("warning", "▸")} ${theme.fg("muted", t.tool)}: ${theme.fg("dim", t.args)}`,
-                0, 0,
-              ));
-            } else {
-              box.addChild(new Text(`  ${theme.fg("muted", t.tool)}: ${theme.fg("dim", t.args)}`, 0, 0));
+          if (expanded) {
+            // ── Expanded view: turns, streaming text, tool log ──
+
+            // Completed turns
+            for (const turn of streamingTurns) {
+              box.addChild(new Text(theme.fg("accent", "─── Turn ───"), 0, 0));
+              if (turn.tools && turn.tools.length > 0) {
+                box.addChild(new Text(theme.fg("dim", `  Tools: ${turn.tools.join(", ")}`), 0, 0));
+              }
+              const turnPreview = turn.text.length > 500
+                ? turn.text.slice(0, 500) + "…"
+                : turn.text;
+              for (const line of turnPreview.split("\n").slice(0, 10)) {
+                box.addChild(new Text(`  ${theme.fg("text", line)}`, 0, 0));
+              }
+              if (turnPreview.split("\n").length > 10) {
+                box.addChild(new Text(theme.fg("muted", "  … (truncated)"), 0, 0));
+              }
+            }
+
+            // Current streaming text
+            if (streamingText) {
+              box.addChild(new Text(theme.fg("warning", "─── Streaming ───"), 0, 0));
+              if (currentToolCalls.length > 0) {
+                box.addChild(new Text(theme.fg("dim", `  Tools: ${currentToolCalls.join(", ")}`), 0, 0));
+              }
+              const streamPreview = streamingText.length > 500
+                ? streamingText.slice(-500)
+                : streamingText;
+              for (const line of streamPreview.split("\n").slice(-10)) {
+                box.addChild(new Text(`  ${theme.fg("text", line)}`, 0, 0));
+              }
+            }
+
+            // Tool log (expanded)
+            const tools = progress.recentTools;
+            const toShow = tools.slice(-WIDGET_TOOL_LIMIT);
+            if (toShow.length > 0) {
+              box.addChild(new Text(theme.fg("accent", "─── Tools ───"), 0, 0));
+              for (const t of toShow) {
+                if (t.status === "running") {
+                  box.addChild(new Text(
+                    `  ${theme.fg("warning", "▸")} ${theme.fg("muted", t.tool)}: ${theme.fg("dim", t.args)}`,
+                    0, 0,
+                  ));
+                } else {
+                  box.addChild(new Text(`    ${theme.fg("muted", t.tool)}: ${theme.fg("dim", t.args)}`, 0, 0));
+                }
+              }
+            }
+          } else {
+            // ── Collapsed view: compact tool log ──
+
+            const tools = progress.recentTools;
+            const toShow = tools.slice(-WIDGET_TOOL_LIMIT);
+            const skipped = tools.length - toShow.length;
+            if (skipped > 0) {
+              box.addChild(new Text(theme.fg("muted", `  … ${skipped} earlier`), 0, 0));
+            }
+            for (const t of toShow) {
+              if (t.status === "running") {
+                box.addChild(new Text(
+                  `${theme.fg("warning", "▸")} ${theme.fg("muted", t.tool)}: ${theme.fg("dim", t.args)}`,
+                  0, 0,
+                ));
+              } else {
+                box.addChild(new Text(`  ${theme.fg("muted", t.tool)}: ${theme.fg("dim", t.args)}`, 0, 0));
+              }
+            }
+
+            if (progress.lastMessage) {
+              const preview = progress.lastMessage.length > 100
+                ? progress.lastMessage.slice(0, 100) + "…"
+                : progress.lastMessage;
+              box.addChild(new Text(theme.fg("text", preview), 0, 0));
             }
           }
 
-          if (progress.lastMessage) {
-            const preview = progress.lastMessage.length > 100
-              ? progress.lastMessage.slice(0, 100) + "…"
-              : progress.lastMessage;
-            box.addChild(new Text(theme.fg("text", preview), 0, 0));
-          }
-
+          // Usage line (always shown)
           const usageParts: string[] = [];
           if (result.usage.turns) usageParts.push(theme.fg("dim", `${result.usage.turns} turn${result.usage.turns !== 1 ? "s" : ""}`));
           if (result.usage.input) usageParts.push(theme.fg("dim", `↑${formatTokens(result.usage.input)}`));
@@ -230,6 +295,10 @@ export async function runSubagent(
           const lines = box.render(width);
           lines.push("");
           return lines;
+        },
+        setExpanded(_expanded: boolean) {
+          // Trigger re-render when user toggles expanded state (Ctrl+O)
+          if (tuiRef?.requestRender) tuiRef.requestRender();
         },
         invalidate: () => {},
       };
@@ -281,6 +350,9 @@ export async function runSubagent(
       progress.toolCount = 0;
       progress.lastMessage = "";
       progress.status = "running";
+      streamingText = "";
+      streamingTurns.length = 0;
+      currentToolCalls = [];
       lastActivityTime = Date.now();
     }
 
@@ -327,6 +399,7 @@ export async function runSubagent(
 
         const processLine = (line: string) => {
           if (!line.trim()) return;
+          lastActivityTime = Date.now();
           try {
             const evt = JSON.parse(line) as any;
             progress.durationMs = Date.now() - startTime;
@@ -340,6 +413,7 @@ export async function runSubagent(
                 status: "running",
               });
               if (progress.recentTools.length > 20) progress.recentTools = progress.recentTools.slice(-20);
+              currentToolCalls.push(evt.toolName);
               fireUpdate();
             }
 
@@ -360,6 +434,15 @@ export async function runSubagent(
             }
 
             if (evt.type === "tool_result_end") fireUpdate();
+
+            // Track streaming text from assistant messages
+            if (evt.type === "message_update" && evt.assistantMessageEvent) {
+              const ame = evt.assistantMessageEvent;
+              if (ame.type === "text_delta" && ame.delta) {
+                streamingText += ame.delta;
+                fireUpdate();
+              }
+            }
 
             if (evt.type === "message_end" && evt.message) {
               const msg = evt.message;
@@ -395,6 +478,19 @@ export async function runSubagent(
                   }
                   if (proseLines.length > 0) progress.lastMessage = proseLines.slice(0, 3).join(" ");
                 }
+
+                // Save completed turn for expanded view
+                const turnText = streamingText || text || "";
+                if (turnText) {
+                  streamingTurns.push({
+                    role: "assistant",
+                    text: turnText,
+                    tools: currentToolCalls.length > 0 ? [...currentToolCalls] : undefined,
+                  });
+                  if (streamingTurns.length > 20) streamingTurns.splice(0, streamingTurns.length - 20);
+                }
+                streamingText = "";
+                currentToolCalls = [];
               }
               fireUpdate();
             }
