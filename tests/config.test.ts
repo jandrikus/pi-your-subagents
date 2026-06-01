@@ -45,6 +45,7 @@ function makeScoutConfig(overrides: Partial<SubagentConfig> = {}): SubagentConfi
     promptGuidelines: ["Always spawn scout before non-trivial work."],
     tools: ["read", "grep", "find", "ls"],
     model: "",
+    enabled: true,
     extensions: [],
     taskTemplate: "Examine: {target}\n\nScope: {scope}",
     parameters: [
@@ -306,6 +307,99 @@ systemPrompt: "ok"
     const configs = loadAllAgentConfigs(globalDir, localDir);
     expect(configs).toHaveLength(2);
     expect(configs.map((c) => c.name).sort()).toEqual(["reviewer", "scout"]);
+  });
+
+  it("skips agents with enabled: false", () => {
+    writeAgentYaml(globalDir, "disabled.yml", `
+name: disabled
+label: Disabled
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+enabled: false
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toHaveLength(0);
+  });
+
+  it("loads agent with enabled: true explicitly set", () => {
+    writeAgentYaml(globalDir, "explicit.yml", `
+name: explicit
+label: Explicit
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+enabled: true
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toHaveLength(1);
+    expect(configs[0].name).toBe("explicit");
+    expect(configs[0].enabled).toBe(true);
+  });
+
+  it("loads agent when enabled field is missing (defaults to true)", () => {
+    writeAgentYaml(globalDir, "nodefault.yml", `
+name: nodefault
+label: No Default
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+# enabled field intentionally omitted
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toHaveLength(1);
+    expect(configs[0].enabled).toBe(true);
+  });
+
+  it("local enabled: false overrides global enabled: true", () => {
+    writeAgentYaml(globalDir, "scout.yml", `
+name: scout
+label: Scout
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+enabled: true
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+
+    writeAgentYaml(localDir, "scout.yml", `
+name: scout
+label: Scout (disabled)
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+enabled: false
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs).toHaveLength(0);
   });
 
   it("skips agents missing systemPrompt", () => {

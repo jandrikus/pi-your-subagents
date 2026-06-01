@@ -32,6 +32,8 @@ export interface SubagentConfig {
   /** Tools available to the subagent (e.g. read, grep, bash, write). Empty = unrestricted (all built-in tools). */
   tools: string[];
   model: string; // "" = use parent model
+  /** Whether this agent is loaded by the harness. Defaults to true when missing. */
+  enabled: boolean;
   extensions: string[]; // e.g. ["npm:pi-search-tool"]; empty = --no-extensions
   taskTemplate: string; // e.g. "Examine the following target: {target}\n\nScope: {scope}"
   parameters: SubagentParameter[];
@@ -102,6 +104,7 @@ function parseAgentYaml(filePath: string): SubagentConfig | null {
       promptGuidelines: cfg.promptGuidelines as string[],
       tools: Array.isArray(cfg.tools) ? (cfg.tools as string[]) : [],
       model: typeof cfg.model === "string" ? (cfg.model as string) : "",
+      enabled: cfg.enabled !== false,
       extensions: Array.isArray(cfg.extensions) ? (cfg.extensions as string[]) : [],
       taskTemplate: typeof cfg.taskTemplate === "string" ? cfg.taskTemplate : "",
       parameters: (cfg.parameters as Array<Record<string, unknown>>).map((p) => ({
@@ -162,7 +165,10 @@ export function loadAllAgentConfigs(
     merged.set(name, config);
   }
 
-  return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name));
+  // Filter out disabled agents after merge (local enabled: false can disable a global agent)
+  return [...merged.values()]
+    .filter((c) => c.enabled)
+    .sort((a, b) => a.name.localeCompare(b.name));
 }
 
 // ── Pi Arg Builder ────────────────────────────────────────────────────
