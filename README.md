@@ -20,6 +20,7 @@ Agent definitions are loaded from the [Awesome Agents Library](https://github.co
 - **Subagents as child processes** — Each agent runs as a `pi` child process with live TUI progress widgets
 - **Foreground or background** — Subagents return their result inline by default; opt into detached background execution per call or per agent
 - **Fork the parent** — Optionally fork the parent conversation so the subagent inherits full context and the provider's prompt cache stays warm
+- **`submit` / `feedback`** — Two tools every subagent always has, on top of its allowlist: deliver a clean final result, and flag walls/missing capabilities (persisted for inspection)
 - **Local precedence** — `.pi/agents/agent.yml` overrides `~/.pi/agents/agent.yml`
 - **Agent control panel** — `Ctrl+Shift+1` to stop, cancel, or view running agents
 - **Activity timeout** — Detects stuck processes (10 min) and marks as failed
@@ -89,6 +90,43 @@ When the parent session has no file on disk (ephemeral), the in-memory branch is
 serialized to a temporary session and used as the fork source; the forked child
 then also stays ephemeral. Otherwise the forked session is persisted alongside
 the parent and is browsable via `/resume`.
+
+## Reporting back: `submit` & `feedback`
+
+Beyond its declared `tools`, every subagent is always given two extra tools — in
+both isolated and forked runs, independent of the allowlist:
+
+### `submit(text)`
+
+Delivers the subagent's **final result** as a tool call rather than as trailing
+prose. The parent captures it from the child's event stream, uses it as the
+authoritative tool result returned to the orchestrator, and stops the child as
+soon as it arrives (saving tokens). If a subagent never calls `submit`, the
+parent falls back to its last assistant message.
+
+### `feedback(text)`
+
+For when the subagent hits a **wall** — missing context, a tool it needed but
+lacked, an ambiguous or impossible task. The parent:
+
+- surfaces the feedback to the orchestrator in the run summary, and
+- persists the whole run for you to inspect, under
+  `~/.pi/agents/feedback/<timestamp>-<agent>-<id>/`:
+
+  | File | Contents |
+  |------|----------|
+  | `feedback.md` | The feedback text + a header (agent, model, task, exit, duration) |
+  | `session.jsonl` | The subagent's reconstructed transcript |
+  | `meta.json` | Run metadata (role, model, cwd, usage, exit code, timestamp) |
+
+This makes it easy to see how your subagents actually behave and what they need.
+
+Both tools are registered **without** a prompt snippet, so they never appear in
+the system-prompt tool roster — which keeps a forked child's system prompt
+byte-identical to the parent's. The parent registers the same hidden pair so the
+cached tool-definition block matches too, preserving fork-mode prompt-cache
+parity. Forked children are told about the tools via the leading user message;
+isolated children via their appended system prompt.
 
 ## Installation
 
