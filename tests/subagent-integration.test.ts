@@ -9,7 +9,7 @@
  * 3. Waits for the full run (including background subagent + followUp injection) to complete
  * 4. Asserts that a custom_message with customType "subagent-result" appears in the parent messages
  *
- * Model: xiaomi-token-plan-ams/mimo-v2.5
+ * Model: deepseek/deepseek-v4-flash
  *
  * Run: vitest run tests/subagent-integration.test.ts
  */
@@ -28,8 +28,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { extractTextFromContent } from "../extensions/utils";
 
-const TEST_MODEL_PROVIDER = "xiaomi-token-plan-ams";
-const TEST_MODEL_ID = "mimo-v2.5";
+const TEST_MODEL_PROVIDER = "deepseek";
+const TEST_MODEL_ID = "deepseek-v4-flash";
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -45,7 +45,7 @@ describe("subagent result injection into parent messages", () => {
   it(
     "injects subagent-result custom_message into parent session after subagent completes",
     { timeout: 300_000 },
-    async () => {
+    async (ctx) => {
       const extensionPath = path.resolve(__dirname, "..", "extensions", "index.ts");
 
       // ── Model & Auth ───────────────────────────────────────────
@@ -106,12 +106,31 @@ describe("subagent result injection into parent messages", () => {
           `scope: "full file"
 
 ` +
-          `Important: the scout runs in the background. After calling the scout tool,
+          `Important: call the scout tool with the argument background set to true, so it runs in the background. After calling the scout tool,
 ` +
           `DO NOT respond yet. Wait for the scout report to arrive as a follow-up message.
 ` +
           `Once you receive the full scout report, respond with ONLY the exact phrase: "SCOUT_RESULT_RECEIVED"`,
       );
+
+      // getAvailable() only confirms a key is configured, not that it is valid.
+      // If the provider rejected our credentials, skip rather than hang for the
+      // full timeout — this test needs a working live model.
+      const authError = [...session.messages]
+        .reverse()
+        .find(
+          (m: any) =>
+            m.role === "assistant" &&
+            m.stopReason === "error" &&
+            /401|invalid api key|unauthor|forbidden|expired|invalid.*token/i.test(
+              m.errorMessage || "",
+            ),
+        );
+      if (authError) {
+        ctx.skip(
+          `Live model ${TEST_MODEL_PROVIDER}/${TEST_MODEL_ID} unavailable: ${(authError as any).errorMessage}`,
+        );
+      }
 
       // Poll session.messages until the subagent-result custom message appears
       await new Promise<void>((resolve, reject) => {

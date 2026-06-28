@@ -86,7 +86,7 @@ describe("subagent control panel backend", () => {
 
       await scoutTool.execute(
         "test-cancel",
-        { target: targetPath, scope: "full file" },
+        { target: targetPath, scope: "full file", background: true },
         controller.signal,
         undefined,
         { cwd: process.cwd(), ui: {} },
@@ -128,7 +128,7 @@ describe("subagent control panel backend", () => {
 
       scoutTool.execute(
         "test-abort-during",
-        { target: targetPath, scope: "full file" },
+        { target: targetPath, scope: "full file", background: true },
         controller.signal,
         undefined,
         { cwd: process.cwd(), ui: {} },
