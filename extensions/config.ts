@@ -39,6 +39,18 @@ export interface SubagentConfig {
   parameters: SubagentParameter[];
   /** System prompt for the subagent. Required — agents without one are skipped. */
   systemPrompt: string;
+  /**
+   * Default for the `fork` arg. When true, the subagent forks the parent's
+   * conversation (inherits full context, cache-preserving) instead of running
+   * isolated. The parent LLM can override per call. Default: false.
+   */
+  fork: boolean;
+  /**
+   * Default for the `background` arg. When true, the subagent runs detached and
+   * delivers its result in a later turn. When false (default), the tool call
+   * blocks and returns the result inline. The parent LLM can override per call.
+   */
+  background: boolean;
 }
 
 // ── Extension Settings ───────────────────────────────────────────────
@@ -113,6 +125,8 @@ function parseAgentYaml(filePath: string): SubagentConfig | null {
         required: p.required !== false,
       })),
       systemPrompt: cfg.systemPrompt as string,
+      fork: cfg.fork === true,
+      background: cfg.background === true,
     };
   } catch {
     return null;
@@ -270,4 +284,99 @@ export function assembleTask(config: SubagentConfig, params: Record<string, stri
   }
 
   return task.trim();
+}
+
+// ── Fork Mode ─────────────────────────────────────────────────────────
+//
+// In fork mode the child pi process forks the parent's session (--fork) so it
+// inherits the full conversation as context. To keep the system-prompt prefix
+// byte-identical to the parent's — which is what lets the provider reuse the
+// prompt cache — we must NOT pass --append-system-prompt or any tool/skill/
+// extension flag that would alter that prefix. Instead:
+//   1. The agent's systemPrompt + a tool-restriction notice ride in the leading
+//      user message (buildForkUserMessage).
+//   2. The restriction is actually ENFORCED at runtime by the in-process
+//      tool_call guard the child registers when PI_SUBAGENT_ALLOWED_TOOLS is set
+//      (see index.ts). The notice just keeps the model from wasting turns on
+//      tools it cannot use.
+
+/** Sentinel-wrapped, parsable block telling the forked agent its real constraints. */
+export function buildDeviationsBlock(config: SubagentConfig): string {
+  if (!config.tools || config.tools.length === 0) return ""; // unrestricted — nothing to declare
+  return [
+    `‹pi-subagent role="${config.name}"›`,
+    `allowed-tools: ${config.tools.join(", ")}`,
+    `‹/pi-subagent›`,
+    "You are running as a forked subagent: the entire conversation above is your" +
+      " context. Only the tools listed above are available to you — every other" +
+      " tool, including spawning further subagents, is disabled and will be" +
+      " blocked if you attempt it. Work within this toolset and reply with your" +
+      " final result.",
+  ].join("\n");
+}
+
+/**
+ * Builds the leading user message for a forked subagent:
+ * the agent's system prompt + the tool deviations notice + the task.
+ */
+export function buildForkUserMessage(config: SubagentConfig, task: string): string {
+  const parts: string[] = [config.systemPrompt.trim()];
+  const deviations = buildDeviationsBlock(config);
+  if (deviations) parts.push(deviations);
+  parts.push("---");
+  parts.push(`Task: ${task}`);
+  return parts.join("\n\n");
+}
+
+/**
+ * Builds the `pi` CLI args for a forked subagent. Deliberately minimal — every
+ * omitted flag preserves system-prompt parity with the parent (cache reuse).
+ *
+ * @param source        Session file (or serialized branch) to fork from
+ * @param ephemeral     When true (parent had no session file) add --no-session
+ * @param model         Model to run with (default: parent's, for cache parity)
+ * @param message       The leading user message
+ * @param messagePath   If the message is long, path to the already-written file
+ */
+export function buildForkSubagentArgs(
+  source: string,
+  ephemeral: boolean,
+  model: string | undefined,
+  message: string,
+  messagePath?: string,
+): string[] {
+  const args: string[] = ["--mode", "json", "-p", "--fork", source];
+
+  if (ephemeral) args.push("--no-session");
+  if (model) args.push("--model", model);
+
+  if (message.length > TASK_INLINE_LIMIT && messagePath) {
+    args.push(`@${messagePath}`);
+  } else {
+    args.push(message);
+  }
+
+  return args;
+}
+
+/**
+ * Serializes a session branch (header + entries) to JSONL text in pi's v3
+ * format, so an ephemeral (unsaved) parent conversation can still be used as a
+ * `--fork` source. Entries are written chronologically (root → leaf).
+ */
+export function serializeSessionBranch(opts: {
+  sessionId: string;
+  cwd: string;
+  timestamp: string;
+  entries: unknown[];
+}): string {
+  const header = {
+    type: "session",
+    version: 3,
+    id: opts.sessionId,
+    timestamp: opts.timestamp,
+    cwd: opts.cwd,
+  };
+  const lines = [JSON.stringify(header), ...opts.entries.map((e) => JSON.stringify(e))];
+  return lines.join("\n") + "\n";
 }

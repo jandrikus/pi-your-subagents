@@ -16,6 +16,7 @@ import { Box, Text } from "@earendil-works/pi-tui";
 import type { SubagentConfig } from "./config";
 import {
   buildSubagentArgs,
+  buildForkSubagentArgs,
   TASK_INLINE_LIMIT,
 } from "./config";
 import {
@@ -122,6 +123,29 @@ function resolvePiBinary(): { command: string; baseArgs: string[] } {
   return { command: "pi", baseArgs: [] };
 }
 
+// ── Fork Options ───────────────────────────────────────────────────────
+
+/**
+ * When present, the subagent forks the parent's conversation instead of running
+ * isolated. The child reproduces the parent's system prompt (for cache reuse)
+ * and the agent's specialization rides in `userMessage`; the restricted toolset
+ * is enforced at runtime via the PI_SUBAGENT_ALLOWED_TOOLS env guard.
+ */
+export interface ForkOptions {
+  /** Session file (or serialized branch) to fork from. */
+  source: string;
+  /** True when the parent had no session file → child stays ephemeral. */
+  ephemeral: boolean;
+  /** Model to run with — default the parent's, to keep the cache prefix aligned. */
+  model?: string;
+  /** Allowed tool names. Empty = unrestricted (no guard). */
+  allowedTools: string[];
+  /** Agent name, surfaced to the child as PI_SUBAGENT_ROLE. */
+  role: string;
+  /** Leading user message: system prompt + deviations notice + task. */
+  userMessage: string;
+}
+
 // ── Run Subagent ──────────────────────────────────────────────────────
 
 export async function runSubagent(
@@ -133,6 +157,7 @@ export async function runSubagent(
   cwd: string,
   startTime: number,
   ui: any,
+  fork?: ForkOptions,
 ): Promise<{ result: SubagentResult; widgetId: string }> {
   const result: SubagentResult = {
     task,
@@ -362,16 +387,47 @@ export async function runSubagent(
 
     try {
       tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `pi-subagent-${config.name}-`));
-      const promptPath = path.join(tempDir, "prompt.md");
-      await fs.promises.writeFile(promptPath, systemPrompt, { encoding: "utf-8", mode: 0o600 });
 
-      let taskPath: string | undefined;
-      if (task.length > TASK_INLINE_LIMIT) {
-        taskPath = path.join(tempDir, "task.md");
-        await fs.promises.writeFile(taskPath, `Task: ${task}`, { encoding: "utf-8", mode: 0o600 });
+      let args: string[];
+      let spawnEnv: NodeJS.ProcessEnv = process.env;
+
+      if (fork) {
+        // ── Fork mode: inherit parent context, enforce tools via env guard ──
+        let messagePath: string | undefined;
+        if (fork.userMessage.length > TASK_INLINE_LIMIT) {
+          messagePath = path.join(tempDir, "message.md");
+          await fs.promises.writeFile(messagePath, fork.userMessage, { encoding: "utf-8", mode: 0o600 });
+        }
+        args = buildForkSubagentArgs(
+          fork.source,
+          fork.ephemeral,
+          fork.model,
+          fork.userMessage,
+          messagePath,
+        );
+        spawnEnv = {
+          ...process.env,
+          PI_SUBAGENT_ROLE: fork.role,
+          // Presence of this var activates the child's tool_call guard.
+          // Omit it when unrestricted so the child runs with the full toolset.
+          ...(fork.allowedTools.length > 0
+            ? { PI_SUBAGENT_ALLOWED_TOOLS: fork.allowedTools.join(",") }
+            : {}),
+        };
+      } else {
+        // ── Isolated mode (default): ephemeral child, specialized system prompt ──
+        const promptPath = path.join(tempDir, "prompt.md");
+        await fs.promises.writeFile(promptPath, systemPrompt, { encoding: "utf-8", mode: 0o600 });
+
+        let taskPath: string | undefined;
+        if (task.length > TASK_INLINE_LIMIT) {
+          taskPath = path.join(tempDir, "task.md");
+          await fs.promises.writeFile(taskPath, `Task: ${task}`, { encoding: "utf-8", mode: 0o600 });
+        }
+
+        args = buildSubagentArgs(config, promptPath, model, task, taskPath);
       }
 
-      const args = buildSubagentArgs(config, promptPath, model, task, taskPath);
       const spawnArgs = [piBin.command, ...piBin.baseArgs, ...args];
 
       let attemptAborted = false;
@@ -382,6 +438,7 @@ export async function runSubagent(
           cwd,
           shell: false,
           stdio: ["ignore", "pipe", "pipe"],
+          env: spawnEnv,
         });
 
         activityCheckTimer = setInterval(() => {

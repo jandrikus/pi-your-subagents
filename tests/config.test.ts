@@ -15,6 +15,10 @@ import * as path from "node:path";
 import {
   loadAllAgentConfigs,
   buildSubagentArgs,
+  buildForkSubagentArgs,
+  buildForkUserMessage,
+  buildDeviationsBlock,
+  serializeSessionBranch,
   assembleTask,
   getExtensionConfigDir,
   loadExtensionSettings,
@@ -54,6 +58,8 @@ function makeScoutConfig(overrides: Partial<SubagentConfig> = {}): SubagentConfi
       { name: "context", description: "Helpful context", required: false },
     ],
     systemPrompt: "You are Scout, a reconnaissance agent.",
+    fork: false,
+    background: false,
     ...overrides,
   };
 }
@@ -549,6 +555,139 @@ describe("buildSubagentArgs", () => {
     expect(extFlags).toHaveLength(2);
     expect(args).toContain("npm:pi-search-tool");
     expect(args).toContain("npm:pi-write-tool");
+  });
+});
+
+// ── fork: YAML parsing ──────────────────────────────────────────────
+
+describe("fork/background config parsing", () => {
+  let globalDir: string;
+  let localDir: string;
+
+  beforeEach(() => {
+    globalDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-global-"));
+    localDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-local-"));
+  });
+
+  afterEach(() => {
+    fs.rmSync(globalDir, { recursive: true, force: true });
+    fs.rmSync(localDir, { recursive: true, force: true });
+  });
+
+  it("defaults fork and background to false when omitted", () => {
+    writeAgentYaml(globalDir, "scout.yml", `
+name: scout
+label: Scout
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs[0].fork).toBe(false);
+    expect(configs[0].background).toBe(false);
+  });
+
+  it("parses fork: true and background: true", () => {
+    writeAgentYaml(globalDir, "reviewer.yml", `
+name: reviewer
+label: Reviewer
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+fork: true
+background: true
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs[0].fork).toBe(true);
+    expect(configs[0].background).toBe(true);
+  });
+});
+
+// ── fork: builders ──────────────────────────────────────────────────
+
+describe("buildForkSubagentArgs", () => {
+  it("forks from source and inlines the message — no isolation flags", () => {
+    const args = buildForkSubagentArgs("/sess/parent.jsonl", false, "sonnet", "hello");
+    expect(args).toContain("--fork");
+    expect(args[args.indexOf("--fork") + 1]).toBe("/sess/parent.jsonl");
+    expect(args).toContain("--model");
+    expect(args).toContain("sonnet");
+    expect(args).toContain("hello");
+    // Cache-parity: none of the prompt-altering flags appear
+    expect(args).not.toContain("--no-session");
+    expect(args).not.toContain("--no-skills");
+    expect(args).not.toContain("--no-extensions");
+    expect(args).not.toContain("--tools");
+    expect(args).not.toContain("--append-system-prompt");
+  });
+
+  it("adds --no-session only when ephemeral", () => {
+    const eph = buildForkSubagentArgs("/tmp/p.jsonl", true, undefined, "hi");
+    expect(eph).toContain("--no-session");
+    const saved = buildForkSubagentArgs("/sess/p.jsonl", false, undefined, "hi");
+    expect(saved).not.toContain("--no-session");
+  });
+
+  it("uses @file reference for long messages", () => {
+    const long = "x".repeat(TASK_INLINE_LIMIT + 1);
+    const args = buildForkSubagentArgs("/p.jsonl", false, undefined, long, "/tmp/msg.md");
+    expect(args).toContain("@/tmp/msg.md");
+    expect(args).not.toContain(long);
+  });
+});
+
+describe("buildDeviationsBlock / buildForkUserMessage", () => {
+  it("declares the allowlist in a parsable sentinel block", () => {
+    const cfg = makeScoutConfig({ name: "reviewer", tools: ["read", "grep"] });
+    const block = buildDeviationsBlock(cfg);
+    expect(block).toContain(`role="reviewer"`);
+    expect(block).toContain("allowed-tools: read, grep");
+    expect(block).toContain("‹/pi-subagent›");
+  });
+
+  it("omits the deviations block when unrestricted", () => {
+    const cfg = makeScoutConfig({ tools: [] });
+    expect(buildDeviationsBlock(cfg)).toBe("");
+  });
+
+  it("leading user message carries system prompt, deviations, and task", () => {
+    const cfg = makeScoutConfig({ tools: ["read"], systemPrompt: "You are Scout." });
+    const msg = buildForkUserMessage(cfg, "examine ./src");
+    expect(msg.startsWith("You are Scout.")).toBe(true);
+    expect(msg).toContain("allowed-tools: read");
+    expect(msg).toContain("Task: examine ./src");
+  });
+});
+
+describe("serializeSessionBranch", () => {
+  it("emits a v3 header followed by entries as JSONL", () => {
+    const text = serializeSessionBranch({
+      sessionId: "abc-123",
+      cwd: "/proj",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      entries: [
+        { type: "message", id: "a1", parentId: null, message: { role: "user", content: "hi" } },
+        { type: "message", id: "b2", parentId: "a1", message: { role: "assistant", content: [] } },
+      ],
+    });
+    const lines = text.trim().split("\n");
+    const header = JSON.parse(lines[0]);
+    expect(header.type).toBe("session");
+    expect(header.version).toBe(3);
+    expect(header.id).toBe("abc-123");
+    expect(header.cwd).toBe("/proj");
+    expect(JSON.parse(lines[1]).id).toBe("a1");
+    expect(JSON.parse(lines[2]).parentId).toBe("a1");
   });
 });
 

@@ -17,7 +17,9 @@ Agent definitions are loaded from the [Awesome Agents Library](https://github.co
 
 ## Features
 
-- **Background execution** — Subagents run as `pi` child processes with live TUI progress widgets
+- **Subagents as child processes** — Each agent runs as a `pi` child process with live TUI progress widgets
+- **Foreground or background** — Subagents return their result inline by default; opt into detached background execution per call or per agent
+- **Fork the parent** — Optionally fork the parent conversation so the subagent inherits full context and the provider's prompt cache stays warm
 - **Local precedence** — `.pi/agents/agent.yml` overrides `~/.pi/agents/agent.yml`
 - **Agent control panel** — `Ctrl+Shift+1` to stop, cancel, or view running agents
 - **Activity timeout** — Detects stuck processes (10 min) and marks as failed
@@ -35,6 +37,8 @@ tools:
   - grep
 model: ""            # empty = use parent model
 extensions: []       # empty = no extensions
+fork: false          # default for the `fork` arg (see Execution Modes)
+background: false    # default for the `background` arg (see Execution Modes)
 taskTemplate: "Do X: {param1}"
 parameters:
   - name: param1
@@ -43,6 +47,48 @@ parameters:
 systemPrompt: >
   System prompt for the agent when spawned.
 ```
+
+## Execution Modes
+
+Every agent tool exposes two reserved boolean arguments. The parent LLM can set
+them per call; the value falls back to the agent's YAML default (`fork` /
+`background`, both `false`) when omitted.
+
+### `background`
+
+- **`false` (default)** — the tool call blocks and returns the subagent's result
+  inline, in the same turn. Best when the parent needs the answer to continue.
+- **`true`** — the subagent runs detached; the tool returns immediately and the
+  result is delivered as a follow-up in a later turn. Best for fire-and-forget
+  work or spawning several subagents in parallel.
+
+### `fork`
+
+- **`false` (default)** — the subagent runs **isolated**: an ephemeral `pi`
+  child with only its system prompt and the assembled task. No parent context.
+- **`true`** — the subagent **forks the parent conversation**, inheriting the
+  full history as context so it understands the task far better. The task arrives
+  as a trailing user message.
+
+How fork preserves the prompt cache: the child reproduces the parent's exact
+system prompt (same model, tools, skills, and extensions), so the provider can
+reuse the cached prefix. The agent's specialization therefore rides in the
+**leading user message** (system prompt + task) rather than in
+`--append-system-prompt`. The agent's `tools` list is still **enforced** — not
+via flags that would change the system prompt, but by an in-process guard that
+blocks any tool outside the allowlist (and blocks nested subagent spawns). A
+parsable notice is included so the model knows its real toolset:
+
+```text
+‹pi-subagent role="my-agent"›
+allowed-tools: read, grep
+‹/pi-subagent›
+```
+
+When the parent session has no file on disk (ephemeral), the in-memory branch is
+serialized to a temporary session and used as the fork source; the forked child
+then also stays ephemeral. Otherwise the forked session is persisted alongside
+the parent and is browsable via `/resume`.
 
 ## Installation
 

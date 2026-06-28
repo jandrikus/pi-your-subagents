@@ -13,7 +13,9 @@
  */
 
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
@@ -32,8 +34,11 @@ import {
   loadExtensionSettings,
   loadAllAgentConfigs,
   assembleTask,
+  buildForkUserMessage,
+  serializeSessionBranch,
 } from "./config";
 import { runSubagent } from "./subagent-runner";
+import type { ForkOptions } from "./subagent-runner";
 import type { SubagentProgress, SubagentResult } from "./subagent-runner";
 import {
   formatTokens,
@@ -77,6 +82,31 @@ let loadedConfigs: SubagentConfig[] = [];
 // ── Main Extension ───────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
+  // ── Forked-subagent guard mode ──────────────────────────────────
+  // When this extension is loaded inside a forked subagent child, the parent
+  // sets PI_SUBAGENT_ALLOWED_TOOLS. We then register a tool_call guard that
+  // blocks any tool outside the allowlist. This enforces the agent's restricted
+  // toolset at runtime WITHOUT touching the system prompt — so the child keeps
+  // the parent's exact prompt prefix and the provider's prompt cache stays warm.
+  // Isolated (non-fork) children are spawned with --no-extensions, so this
+  // extension never loads there and this branch is fork-only by construction.
+  const allowedToolsEnv = process.env.PI_SUBAGENT_ALLOWED_TOOLS;
+  if (allowedToolsEnv !== undefined) {
+    const allowed = new Set(
+      allowedToolsEnv.split(",").map((t) => t.trim()).filter(Boolean),
+    );
+    const role = process.env.PI_SUBAGENT_ROLE || "subagent";
+    pi.on("tool_call", (event: any) => {
+      if (allowed.has(event.toolName)) return undefined;
+      return {
+        block: true,
+        reason:
+          `Tool "${event.toolName}" is disabled for the ${role} subagent. ` +
+          `Allowed tools: ${[...allowed].join(", ") || "(none)"}.`,
+      };
+    });
+  }
+
   // ── Session Start: Sync agents, load configs ──
   pi.on("session_start", async () => {
     const globalAgentsDir = getGlobalAgentsDir();
@@ -145,6 +175,22 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
+    // Reserved control params — injected unless the agent already defines them.
+    if (!("fork" in schemaFields)) {
+      schemaFields.fork = Type.Optional(Type.Boolean({
+        description:
+          `Fork the parent conversation so this subagent inherits the full context ` +
+          `(better task understanding, prompt-cache preserving). Default: ${config.fork}.`,
+      }));
+    }
+    if (!("background" in schemaFields)) {
+      schemaFields.background = Type.Optional(Type.Boolean({
+        description:
+          `Run detached and deliver the result in a later turn instead of blocking ` +
+          `and returning inline. Default: ${config.background}.`,
+      }));
+    }
+
     const toolName = config.name;
 
     pi.registerTool({
@@ -160,9 +206,73 @@ export default function (pi: ExtensionAPI) {
         const startTime = Date.now();
         const task = assembleTask(config, params as Record<string, string>);
 
+        // Resolve the reserved control flags (per-call arg overrides YAML default).
+        const effFork = typeof params.fork === "boolean" ? params.fork : config.fork;
+        const effBackground =
+          typeof params.background === "boolean" ? params.background : config.background;
+
         // Determine "scope" for control panel display — best effort from params
         const scope = params.scope || params.context || "";
         const target = params.target || params.goal || "";
+
+        // ── Resolve fork context ──
+        // file present  → fork the saved session (child persists in project dir)
+        // no file       → serialize the in-memory branch to a temp source, child
+        //                 stays ephemeral. Either failure path falls back to the
+        //                 isolated (non-fork) run.
+        let forkOpts: ForkOptions | undefined;
+        let cleanupForkSource: (() => void) | undefined;
+        if (effFork) {
+          const sm = ctx.sessionManager;
+          // Reuse the parent's exact provider/id so the forked child rebuilds the
+          // same request prefix the parent cached.
+          const m = ctx.model as any;
+          const parentModel = m
+            ? (m.provider ? `${m.provider}/${m.id}` : m.id)
+            : undefined;
+          const forkModel = config.model || parentModel; // cache parity: prefer parent's model
+          let source: string | undefined;
+          let ephemeral = false;
+
+          const file = sm?.getSessionFile?.();
+          if (file) {
+            source = file;
+          } else if (sm?.getBranch) {
+            try {
+              const entries = [...sm.getBranch()].sort((a: any, b: any) =>
+                String(a.timestamp).localeCompare(String(b.timestamp)),
+              );
+              const text = serializeSessionBranch({
+                sessionId: sm.getSessionId?.() || randomUUID(),
+                cwd: sm.getCwd?.() || ctx.cwd,
+                timestamp: new Date().toISOString(),
+                entries,
+              });
+              const dir = await fs.promises.mkdtemp(
+                path.join(os.tmpdir(), `pi-fork-src-${config.name}-`),
+              );
+              source = path.join(dir, "parent.jsonl");
+              await fs.promises.writeFile(source, text, { encoding: "utf-8", mode: 0o600 });
+              ephemeral = true;
+              cleanupForkSource = () => {
+                try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ok */ }
+              };
+            } catch {
+              source = undefined; // fall back to isolated mode
+            }
+          }
+
+          if (source) {
+            forkOpts = {
+              source,
+              ephemeral,
+              model: forkModel,
+              allowedTools: config.tools,
+              role: config.name,
+              userMessage: buildForkUserMessage(config, task),
+            };
+          }
+        }
 
         const controller = new AbortController();
         if (signal) {
@@ -183,77 +293,108 @@ export default function (pi: ExtensionAPI) {
           config,
         });
 
-        (async () => {
-          try {
-            const { result, widgetId } = await runSubagent(
-              config,
-              systemPrompt,
-              model,
-              task,
-              controller.signal,
-              ctx.cwd,
-              startTime,
-              ctx.ui,
-            );
+        // ── Background mode: detached run, result delivered in a later turn ──
+        if (effBackground) {
+          (async () => {
+            try {
+              const { result, widgetId } = await runSubagent(
+                config, systemPrompt, model, task,
+                controller.signal, ctx.cwd, startTime, ctx.ui, forkOpts,
+              );
 
-            const entry = activeSubagents.get(subagentId);
-            if (entry) entry.widgetId = widgetId;
+              const entry = activeSubagents.get(subagentId);
+              if (entry) entry.widgetId = widgetId;
 
-            const summary = buildSubagentSummary(result, config.label, target, scope);
-            const isError = result.exitCode !== 0;
+              const summary = buildSubagentSummary(result, config.label, target, scope);
+              const isError = result.exitCode !== 0;
 
-            pi.sendMessage({
-              customType: "subagent-result",
-              content: summary,
-              display: true,
-              details: {
-                mode: "widget",
-                task,
-                scope,
-                result,
-                status: isError ? "failed" : "completed",
-                label: config.label,
-              } as SubagentDetails,
-            }, { deliverAs: "followUp", triggerTurn: true });
-          } catch (err) {
-            const entry = activeSubagents.get(subagentId);
-
-            if (entry?.stopped) {
               pi.sendMessage({
                 customType: "subagent-result",
-                content: `The ${config.label} was stopped by the user.`,
+                content: summary,
+                display: true,
+                details: {
+                  mode: "widget", task, scope, result,
+                  status: isError ? "failed" : "completed",
+                  label: config.label,
+                } as SubagentDetails,
+              }, { deliverAs: "followUp", triggerTurn: true });
+            } catch (err) {
+              const entry = activeSubagents.get(subagentId);
+
+              if (entry?.stopped) {
+                pi.sendMessage({
+                  customType: "subagent-result",
+                  content: `The ${config.label} was stopped by the user.`,
+                  display: true,
+                  details: { mode: "widget", task, scope, status: "failed", label: config.label } as SubagentDetails,
+                }, { deliverAs: "followUp", triggerTurn: true });
+                return;
+              }
+
+              pi.sendMessage({
+                customType: "subagent-result",
+                content: `${config.label} failed: ${err instanceof Error ? err.message : String(err)}`,
                 display: true,
                 details: { mode: "widget", task, scope, status: "failed", label: config.label } as SubagentDetails,
               }, { deliverAs: "followUp", triggerTurn: true });
-              return;
+            } finally {
+              activeSubagents.delete(subagentId);
+              if (cleanupForkSource) cleanupForkSource();
             }
+          })();
 
-            pi.sendMessage({
-              customType: "subagent-result",
-              content: `${config.label} failed: ${err instanceof Error ? err.message : String(err)}`,
-              display: true,
-              details: { mode: "widget", task, scope, status: "failed", label: config.label } as SubagentDetails,
-            }, { deliverAs: "followUp", triggerTurn: true });
-          } finally {
-            activeSubagents.delete(subagentId);
+          const statusLines = [
+            `${config.label} started for: ${target}`,
+            `Scope: ${scope}`,
+            "",
+            `The ${config.name} is running in the background. Results will be delivered automatically when complete.`,
+          ];
+          if (toolName !== "research") {
+            statusLines.push("Do NOT read, grep, or explore files yourself while the subagent is working — it is doing that for you.");
+            statusLines.push("You may spawn additional subagents for unrelated targets in parallel.");
           }
-        })();
 
-        const statusLines = [
-          `${config.label} started for: ${target}`,
-          `Scope: ${scope}`,
-          "",
-          `The ${config.name} is running in the background. Results will be delivered automatically when complete.`,
-        ];
-        if (toolName !== "research") {
-          statusLines.push("Do NOT read, grep, or explore files yourself while the subagent is working — it is doing that for you.");
-          statusLines.push("You may spawn additional subagents for unrelated targets in parallel.");
+          return {
+            content: [{ type: "text", text: statusLines.join("\n") }],
+            details: { mode: "widget", task, scope, status: "started", label: config.label } as SubagentDetails,
+          };
         }
 
-        return {
-          content: [{ type: "text", text: statusLines.join("\n") }],
-          details: { mode: "widget", task, scope, status: "started", label: config.label } as SubagentDetails,
-        };
+        // ── Foreground mode (default): block, return the result inline ──
+        try {
+          const { result, widgetId } = await runSubagent(
+            config, systemPrompt, model, task,
+            controller.signal, ctx.cwd, startTime, ctx.ui, forkOpts,
+          );
+
+          const entry = activeSubagents.get(subagentId);
+          if (entry) entry.widgetId = widgetId;
+
+          const summary = buildSubagentSummary(result, config.label, target, scope);
+          const isError = result.exitCode !== 0;
+
+          return {
+            content: [{ type: "text", text: summary }],
+            details: {
+              mode: "widget", task, scope, result,
+              status: isError ? "failed" : "completed",
+              label: config.label,
+            } as SubagentDetails,
+          };
+        } catch (err) {
+          const entry = activeSubagents.get(subagentId);
+          const stopped = entry?.stopped;
+          const content = stopped
+            ? `The ${config.label} was stopped by the user.`
+            : `${config.label} failed: ${err instanceof Error ? err.message : String(err)}`;
+          return {
+            content: [{ type: "text", text: content }],
+            details: { mode: "widget", task, scope, status: "failed", label: config.label } as SubagentDetails,
+          };
+        } finally {
+          activeSubagents.delete(subagentId);
+          if (cleanupForkSource) cleanupForkSource();
+        }
       },
 
       renderCall(args: any, theme: any) {
