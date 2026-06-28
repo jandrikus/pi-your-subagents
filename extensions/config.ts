@@ -185,6 +185,33 @@ export function loadAllAgentConfigs(
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+// ── Always-Available Subagent Tools ───────────────────────────────────
+//
+// `submit` and `feedback` are provided to every subagent on top of its declared
+// `tools`, independent of the allowlist. They are registered WITHOUT a
+// promptSnippet/promptGuidelines so pi omits them from the system-prompt tool
+// roster — which keeps a forked child's system prompt byte-identical to the
+// parent's. The behavior lives parent-side in the subagent runner, which watches
+// the child's JSON event stream for these calls. See feedback-tools.ts.
+
+/** Names of the always-available tools, allowlisted into every restricted run. */
+export const FEEDBACK_TOOL_NAMES = ["submit", "feedback"] as const;
+
+/**
+ * Prose telling the subagent how to use submit/feedback. Injected into the
+ * agent's instructions — the isolated child's appended system prompt, or the
+ * forked child's leading user message — NEVER into a promptSnippet, so it never
+ * enters the cached system-prompt roster.
+ */
+export const FEEDBACK_USAGE = [
+  "## Reporting back",
+  "",
+  "Two tools are always available to you, regardless of your other tools:",
+  "",
+  "- `submit(text)` — deliver your FINAL result. Call it exactly once, when you are done, with your complete answer/report as `text`. This is how your result reaches the orchestrator; prefer it over ending in plain prose. After you submit you are finished.",
+  "- `feedback(text)` — use ONLY when you hit a wall: missing context, a tool you needed but did not have, an ambiguous or impossible task, or anything the orchestrator should know about how this went. Describe the problem and what would have helped. This is for difficulties, not for your normal result.",
+].join("\n");
+
 // ── Pi Arg Builder ────────────────────────────────────────────────────
 
 /** Maximum length for inlining the task string (longer → temp file). */
@@ -205,26 +232,35 @@ export function buildSubagentArgs(
   model: string | undefined,
   task: string,
   taskPath?: string,
+  childExtensionPath?: string,
 ): string[] {
   const args: string[] = [
     "--mode", "json",
     "-p",
     "--no-session",
     "--no-skills",
+    // Discovery off — isolated children load ONLY what we pass explicitly below.
+    // (Explicit -e still works under --no-extensions.) This keeps the child lean
+    // and prevents it from auto-loading the parent's own extension (which would
+    // re-register the agent tools and inject orchestration into the child).
+    "--no-extensions",
   ];
 
-  // Extensions
-  if (config.extensions.length === 0) {
-    args.push("--no-extensions");
-  } else {
-    for (const ext of config.extensions) {
-      args.push("-e", ext);
-    }
+  // Declared extensions still load via explicit -e even with --no-extensions.
+  for (const ext of config.extensions) {
+    args.push("-e", ext);
   }
 
-  // Tools — empty means unrestricted (all pi built-in tools available)
+  // Lean child extension that provides the always-available feedback/submit tools.
+  if (childExtensionPath) {
+    args.push("-e", childExtensionPath);
+  }
+
+  // Tools — empty means unrestricted (all built-ins + the child ext's tools).
+  // When restricted, the always-available feedback/submit must be allowlisted too,
+  // or pi's --tools filter would strip them (it applies to extension tools as well).
   if (config.tools.length > 0) {
-    args.push("--tools", config.tools.join(","));
+    args.push("--tools", [...config.tools, ...FEEDBACK_TOOL_NAMES].join(","));
   }
 
   // System prompt
@@ -339,6 +375,10 @@ export function buildForkUserMessage(config: SubagentConfig, task: string): stri
   const parts: string[] = [config.systemPrompt.trim()];
   const deviations = buildDeviationsBlock(config);
   if (deviations) parts.push(deviations);
+  // submit/feedback are real, always-available tools in the forked child too —
+  // described here (in the user message) rather than the system prompt, so the
+  // forked prompt prefix stays identical to the parent's (prompt-cache parity).
+  parts.push(FEEDBACK_USAGE);
   parts.push("---");
   parts.push(`Task: ${task}`);
   return parts.join("\n\n");

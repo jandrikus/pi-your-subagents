@@ -37,7 +37,9 @@ import {
   buildForkUserMessage,
   buildDefaultsGuideline,
   serializeSessionBranch,
+  FEEDBACK_TOOL_NAMES,
 } from "./config";
+import { registerFeedbackTools } from "./feedback-tools";
 import { runSubagent } from "./subagent-runner";
 import type { ForkOptions } from "./subagent-runner";
 import type { SubagentProgress, SubagentResult } from "./subagent-runner";
@@ -125,6 +127,8 @@ export default function (pi: ExtensionAPI) {
     const role = process.env.PI_SUBAGENT_ROLE || "subagent";
     pi.on("tool_call", (event: any) => {
       if (allowed.has(event.toolName)) return undefined;
+      // submit/feedback are always available, independent of the allowlist.
+      if ((FEEDBACK_TOOL_NAMES as readonly string[]).includes(event.toolName)) return undefined;
       return {
         block: true,
         reason:
@@ -500,7 +504,7 @@ export default function (pi: ExtensionAPI) {
         const icon = isError
           ? theme.fg("error", "✗")
           : theme.fg("success", "✓");
-        const finalOutput = getFinalOutput(r.messages);
+        const finalOutput = (r as any).submittedText || getFinalOutput(r.messages);
 
         if (expanded) {
           const container = new Container();
@@ -615,12 +619,28 @@ export default function (pi: ExtensionAPI) {
     for (const config of loadedConfigs) {
       registerToolsForConfig(config);
     }
+    // Register the always-available submit/feedback tools AFTER the agent tools,
+    // in both the parent and forked children (this factory runs in both). They
+    // carry no promptSnippet/guidelines, so they stay out of the system prompt;
+    // registering them on the parent too keeps the cached tool-definitions block
+    // identical to a forked child's, preserving the prompt cache.
+    registerFeedbackTools(pi);
     if (loadedConfigs.length > 0) {
       registerControlPanel();
     }
   };
 
-  // Register on next tick — session_start may not have fired yet
-  // if this is the initial load.
-  setTimeout(registerAll, 0);
+  // Initial SYNCHRONOUS load + register. pi (and SDK consumers like
+  // createAgentSession) build the session's tool registry at creation — before
+  // session_start fires — so tools registered only from session_start/setTimeout
+  // arrive too late to enter the session. Loading configs and registering here,
+  // in the factory body, is the standard pattern and ensures the agent tools
+  // exist immediately. The session_start handler above reloads (cwd-aware) and
+  // re-registers; re-registration by name is idempotent.
+  try {
+    loadedConfigs = loadAllAgentConfigs(getGlobalAgentsDir(), getLocalAgentsDir());
+  } catch {
+    loadedConfigs = [];
+  }
+  registerAll();
 }

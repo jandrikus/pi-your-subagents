@@ -484,7 +484,8 @@ describe("buildSubagentArgs", () => {
     const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", undefined, "test task");
     expect(args).toContain("--no-extensions");
     expect(args).toContain("--tools");
-    expect(args).toContain("read,grep,find,ls");
+    // submit/feedback are always allowlisted on top of the declared tools.
+    expect(args).toContain("read,grep,find,ls,submit,feedback");
     expect(args).toContain("--no-session");
     expect(args).toContain("--no-skills");
     expect(args.indexOf("--mode")).toBeLessThan(args.indexOf("json"));
@@ -495,7 +496,18 @@ describe("buildSubagentArgs", () => {
     const args = buildSubagentArgs(cfg, "/tmp/prompt.md", undefined, "task");
     expect(args).toContain("-e");
     expect(args).toContain("npm:pi-search-tool");
-    expect(args).not.toContain("--no-extensions");
+    // Discovery is always off now — declared extensions load via explicit -e.
+    expect(args).toContain("--no-extensions");
+  });
+
+  it("loads the child extension and allowlists feedback/submit", () => {
+    const args = buildSubagentArgs(
+      baseConfig, "/tmp/prompt.md", undefined, "task", undefined, "/abs/subagent-child.ts",
+    );
+    const eIdxs = args.flatMap((a, i) => (a === "-e" ? [i] : []));
+    expect(eIdxs.some((i) => args[i + 1] === "/abs/subagent-child.ts")).toBe(true);
+    const toolsIdx = args.indexOf("--tools");
+    expect(args[toolsIdx + 1].endsWith(",submit,feedback")).toBe(true);
   });
 
   it("adds model flag when provided", () => {
@@ -526,7 +538,7 @@ describe("buildSubagentArgs", () => {
     const cfg = { ...baseConfig, tools: ["read", "write", "bash"] };
     const args = buildSubagentArgs(cfg, "/tmp/prompt.md", undefined, "task");
     const toolsIdx = args.indexOf("--tools");
-    expect(args[toolsIdx + 1]).toBe("read,write,bash");
+    expect(args[toolsIdx + 1]).toBe("read,write,bash,submit,feedback");
   });
 
   it("omits --tools when tools is empty (unrestricted)", () => {
@@ -667,6 +679,9 @@ describe("buildDeviationsBlock / buildForkUserMessage", () => {
     expect(msg.startsWith("You are Scout.")).toBe(true);
     expect(msg).toContain("allowed-tools: read");
     expect(msg).toContain("Task: examine ./src");
+    // submit/feedback are described in the user message (not the system prompt).
+    expect(msg).toContain("`submit(text)`");
+    expect(msg).toContain("`feedback(text)`");
   });
 });
 

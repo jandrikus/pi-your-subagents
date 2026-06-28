@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
@@ -17,8 +18,10 @@ import type { SubagentConfig } from "./config";
 import {
   buildSubagentArgs,
   buildForkSubagentArgs,
+  FEEDBACK_USAGE,
   TASK_INLINE_LIMIT,
 } from "./config";
+import { writeFeedbackRecords } from "./feedback-tools";
 import {
   throttle,
   formatTokens,
@@ -89,7 +92,20 @@ export interface SubagentResult {
   stopReason?: string;
   errorMessage?: string;
   progress: SubagentProgress;
+  /** Final result delivered via the `submit` tool, if the agent used it. */
+  submittedText?: string;
+  /** Texts the agent reported via the `feedback` tool during the run. */
+  feedbacks: string[];
+  /** Folder where this run's feedback + transcript was persisted, if any. */
+  feedbackDir?: string;
 }
+
+// Path to the lean child extension that provides feedback/submit to isolated
+// children. It sits next to this file in the package.
+const CHILD_EXTENSION_PATH = path.join(
+  path.dirname(fileURLToPath(import.meta.url)),
+  "subagent-child.ts",
+);
 
 // ── Pi Binary Resolution ─────────────────────────────────────────────
 
@@ -164,6 +180,7 @@ export async function runSubagent(
     exitCode: 0,
     messages: [],
     stderr: "",
+    feedbacks: [],
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
     progress: {
       status: "running",
@@ -416,8 +433,15 @@ export async function runSubagent(
         };
       } else {
         // ── Isolated mode (default): ephemeral child, specialized system prompt ──
+        // Append the submit/feedback usage to the system prompt — fresh session,
+        // so no cache-parity concern (unlike fork mode, where it rides the user
+        // message instead).
         const promptPath = path.join(tempDir, "prompt.md");
-        await fs.promises.writeFile(promptPath, systemPrompt, { encoding: "utf-8", mode: 0o600 });
+        await fs.promises.writeFile(
+          promptPath,
+          `${systemPrompt}\n\n${FEEDBACK_USAGE}`,
+          { encoding: "utf-8", mode: 0o600 },
+        );
 
         let taskPath: string | undefined;
         if (task.length > TASK_INLINE_LIMIT) {
@@ -425,7 +449,7 @@ export async function runSubagent(
           await fs.promises.writeFile(taskPath, `Task: ${task}`, { encoding: "utf-8", mode: 0o600 });
         }
 
-        args = buildSubagentArgs(config, promptPath, model, task, taskPath);
+        args = buildSubagentArgs(config, promptPath, model, task, taskPath, CHILD_EXTENSION_PATH);
       }
 
       const spawnArgs = [piBin.command, ...piBin.baseArgs, ...args];
@@ -434,6 +458,10 @@ export async function runSubagent(
       let activityCheckTimer: ReturnType<typeof setInterval> | undefined;
 
       const exitCode: number = await new Promise<number>((resolve) => {
+        // Set when the agent calls `submit` — we kill the child (deliverable is
+        // already captured from the event below) and treat the run as success.
+        let submitted = false;
+
         const proc = spawn(spawnArgs[0], spawnArgs.slice(1), {
           cwd,
           shell: false,
@@ -462,6 +490,28 @@ export async function runSubagent(
             progress.durationMs = Date.now() - startTime;
 
             if (evt.type === "tool_execution_start") {
+              // Always-available tools: capture parent-side from the stream.
+              // `submit` carries the authoritative final result; `feedback`
+              // flags a difficulty to persist + surface to the orchestrator.
+              const argText =
+                evt.args && typeof evt.args.text === "string" ? evt.args.text : "";
+              if (evt.toolName === "submit") {
+                if (argText) result.submittedText = argText;
+                submitted = true;
+                progress.lastMessage = "Final result submitted.";
+                fireUpdate();
+                // Deliverable captured — stop the child to save tokens/time.
+                proc.kill("SIGTERM");
+                setTimeout(() => !proc.killed && proc.kill("SIGKILL"), 3000);
+                return;
+              }
+              if (evt.toolName === "feedback") {
+                if (argText) result.feedbacks.push(argText);
+                progress.lastMessage = "Subagent reported feedback.";
+                fireUpdate();
+                return;
+              }
+
               progress.toolCount++;
               progress.recentTools.push({
                 tool: evt.toolName,
@@ -583,7 +633,8 @@ export async function runSubagent(
             .join("\n")
             .trim();
           if (result.stderr) progress.error = result.stderr;
-          resolve(code ?? 1);
+          // A submit-triggered kill is a normal completion, not a failure.
+          resolve(submitted ? 0 : (code ?? 1));
         };
 
         proc.on("close", done);
@@ -646,6 +697,22 @@ export async function runSubagent(
 
   progress.status = result.exitCode === 0 && !progress.error ? "completed" : "failed";
   progress.durationMs = Date.now() - startTime;
+
+  // Persist any feedback the agent emitted: transcript + feedback + metadata,
+  // so the user can inspect how the subagent behaved and what it needed.
+  if (result.feedbacks.length > 0) {
+    result.feedbackDir = writeFeedbackRecords({
+      role: config.name,
+      model: result.model,
+      task,
+      cwd,
+      exitCode: result.exitCode,
+      usage: result.usage,
+      messages: result.messages,
+      feedbacks: result.feedbacks,
+      durationMs: progress.durationMs,
+    });
+  }
 
   // Truncate large output
   const lastText = progress.lastMessage;

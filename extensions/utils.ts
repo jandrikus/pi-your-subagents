@@ -211,6 +211,12 @@ export interface SummaryResult {
     error?: string;
     durationMs: number;
   };
+  /** Final result delivered via the `submit` tool, preferred over trailing prose. */
+  submittedText?: string;
+  /** Difficulties the agent reported via the `feedback` tool. */
+  feedbacks?: string[];
+  /** Where this run's feedback was persisted, if any. */
+  feedbackDir?: string;
 }
 
 export function buildSubagentSummary(
@@ -220,11 +226,21 @@ export function buildSubagentSummary(
   scope: string,
   canceledByUser = false,
 ): string {
-  const finalOutput = getFinalOutput(result.messages);
+  // Prefer the explicitly submitted result; fall back to the last assistant text.
+  const finalOutput = result.submittedText || getFinalOutput(result.messages);
   const isError = result.exitCode !== 0;
   const titleCase = label.charAt(0).toUpperCase() + label.slice(1);
 
   const parts: string[] = [];
+
+  // Surface any feedback the subagent raised, up front, so the orchestrator acts
+  // on it. The full transcript + feedback is persisted at feedbackDir.
+  if (result.feedbacks && result.feedbacks.length > 0) {
+    parts.push(`⚠ The ${label} reported feedback (a wall or missing capability):`);
+    for (const f of result.feedbacks) parts.push(`> ${f.replace(/\n/g, "\n> ")}`);
+    if (result.feedbackDir) parts.push(`(saved to ${result.feedbackDir})`);
+    parts.push("");
+  }
 
   if (isError) {
     parts.push(`The ${label} failed while examining: ${target}`);
