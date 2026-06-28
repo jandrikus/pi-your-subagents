@@ -18,6 +18,7 @@ import {
   buildForkSubagentArgs,
   buildForkUserMessage,
   buildDeviationsBlock,
+  buildDefaultsGuideline,
   serializeSessionBranch,
   assembleTask,
   getExtensionConfigDir,
@@ -666,6 +667,23 @@ describe("buildDeviationsBlock / buildForkUserMessage", () => {
     expect(msg.startsWith("You are Scout.")).toBe(true);
     expect(msg).toContain("allowed-tools: read");
     expect(msg).toContain("Task: examine ./src");
+  });
+});
+
+describe("buildDefaultsGuideline", () => {
+  it("describes foreground + isolated defaults", () => {
+    const g = buildDefaultsGuideline(makeScoutConfig({ name: "scout", fork: false, background: false }));
+    expect(g).toContain("`scout`");
+    expect(g).toContain("foreground by default");
+    expect(g).toContain("isolated by default");
+    expect(g).toContain("Override per call");
+  });
+
+  it("describes background + fork defaults when enabled", () => {
+    const g = buildDefaultsGuideline(makeScoutConfig({ name: "reviewer", fork: true, background: true }));
+    expect(g).toContain("`reviewer`");
+    expect(g).toContain("background by default");
+    expect(g).toContain("forks the parent conversation by default");
   });
 });
 

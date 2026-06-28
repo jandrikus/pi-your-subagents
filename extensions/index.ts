@@ -35,6 +35,7 @@ import {
   loadAllAgentConfigs,
   assembleTask,
   buildForkUserMessage,
+  buildDefaultsGuideline,
   serializeSessionBranch,
 } from "./config";
 import { runSubagent } from "./subagent-runner";
@@ -49,6 +50,26 @@ import {
   getFinalOutput,
   buildSubagentSummary,
 } from "./utils";
+
+// ── General Orchestration Block ────────────────────────────────────────
+// Cross-cutting rules on HOW to use subagents — defined once here and injected
+// into the parent's system prompt each turn (deterministic → cache-stable) via
+// before_agent_start, but only when at least one subagent is registered. It is
+// intentionally agent-agnostic: the live roster comes from each tool's
+// promptSnippet ("Available tools"), and agent-specific rules come from each
+// agent's YAML promptGuidelines ("Guidelines"). This block holds only what is
+// common to all subagents, so it never drifts out of sync with what's installed.
+const GENERAL_ORCHESTRATION = `## Subagents
+
+You can delegate work to subagents — specialized helpers exposed as the subagent tools listed under "Available tools". Each carries its own guidelines for when and how to use it; follow those.
+
+General rules:
+- Prefer delegating focused, well-scoped work (reconnaissance, review, research) to the most specific subagent rather than doing it yourself.
+- Give each subagent a complete, self-contained task — it cannot ask you follow-up questions mid-run.
+- While a subagent is doing work for you, do not duplicate that work yourself.
+- Every subagent tool accepts two control arguments:
+  - \`background\` (default false): when false, the call blocks and the result is returned inline in this turn — use it when you need the answer to continue. When true, the subagent runs detached and its result arrives in a later turn — use it for fire-and-forget work or to run several subagents in parallel. After spawning a background subagent, end your turn; do not poll or wait — you are woken when it finishes.
+  - \`fork\` (default false): when true, the subagent inherits this entire conversation as context — use it when the task only makes sense with the full history. When false, it runs isolated with just its own instructions and the task you provide — use it for self-contained work.`;
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -104,6 +125,17 @@ export default function (pi: ExtensionAPI) {
           `Tool "${event.toolName}" is disabled for the ${role} subagent. ` +
           `Allowed tools: ${[...allowed].join(", ") || "(none)"}.`,
       };
+    });
+  } else {
+    // ── Parent-only: inject the general orchestration block ──────────
+    // Skipped in guard mode above so a forked child keeps the parent's exact
+    // system prompt (cache parity) and isn't told to orchestrate. The block is
+    // a constant appended each turn; pi rebuilds the prompt per turn, so this
+    // never accumulates and stays cache-stable. Only injected once at least one
+    // subagent is registered, so a no-agents install adds nothing.
+    pi.on("before_agent_start", (event: any) => {
+      if (loadedConfigs.length === 0) return undefined;
+      return { systemPrompt: `${event.systemPrompt}\n\n${GENERAL_ORCHESTRATION}` };
     });
   }
 
@@ -198,7 +230,9 @@ export default function (pi: ExtensionAPI) {
       label: config.label,
       description: config.promptSnippet,
       promptSnippet: config.promptSnippet,
-      promptGuidelines: config.promptGuidelines,
+      // Append a computed line describing this agent's fork/background defaults,
+      // derived from the actual config so it always matches the real behavior.
+      promptGuidelines: [...config.promptGuidelines, buildDefaultsGuideline(config)],
       parameters: Type.Object(schemaFields),
       async execute(toolCallId: any, params: any, signal: any, _onUpdate: any, ctx: any) {
         const systemPrompt = config.systemPrompt;

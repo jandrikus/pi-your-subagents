@@ -300,6 +300,22 @@ export function assembleTask(config: SubagentConfig, params: Record<string, stri
 //      (see index.ts). The notice just keeps the model from wasting turns on
 //      tools it cannot use.
 
+/**
+ * Computes a guideline line stating the agent's default fork/background behavior,
+ * derived from the actual config values so it can never drift from them. Appended
+ * to the agent's promptGuidelines at registration (see index.ts). Names the tool
+ * explicitly, since guideline bullets are injected flat with no tool prefix.
+ */
+export function buildDefaultsGuideline(config: SubagentConfig): string {
+  const bg = config.background
+    ? "runs in the background by default (its result is delivered in a later turn — end your turn after spawning it)"
+    : "runs in the foreground by default (its result is returned inline in the same turn)";
+  const fk = config.fork
+    ? "forks the parent conversation by default (it inherits the full context)"
+    : "runs isolated by default (it gets only its own instructions and the task you provide)";
+  return `The \`${config.name}\` subagent ${bg}, and ${fk}. Override per call with the \`background\` and \`fork\` arguments.`;
+}
+
 /** Sentinel-wrapped, parsable block telling the forked agent its real constraints. */
 export function buildDeviationsBlock(config: SubagentConfig): string {
   if (!config.tools || config.tools.length === 0) return ""; // unrestricted — nothing to declare
