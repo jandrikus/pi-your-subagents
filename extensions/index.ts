@@ -64,10 +64,16 @@ const GENERAL_ORCHESTRATION = `## Subagents
 You can delegate work to subagents — specialized helpers exposed as the subagent tools listed under "Available tools". Each carries its own guidelines for when and how to use it; follow those.
 
 General rules:
-- Prefer delegating focused, well-scoped work (reconnaissance, review, research) to the most specific subagent rather than doing it yourself.
+- Delegate focused, well-scoped work (reconnaissance, review, research) to the most specific subagent rather than doing it yourself.
 - Give each subagent a complete, self-contained task — it cannot ask you follow-up questions mid-run.
 - While a subagent is doing work for you, do not duplicate that work yourself.
-- Every subagent tool accepts two control arguments:
+
+When to delegate vs. do it yourself:
+- A subagent earns its overhead only when ALL of these hold: the work is genuinely separable, its raw output (file dumps, search results, long traces) would otherwise crowd your own context, and it benefits from a fresh specialized window. If it is not all three, just do the work inline — a subagent runs a full fresh session (~4× the tokens of inline work) and is often slower, not faster. The payoff is context isolation, not speed.
+- Match fan-out to the task: one subagent for a focused lookup, two-to-four for a direct comparison, more only for genuinely broad research. Do not spawn a swarm for simple work, and do not delegate something you could answer in a couple of steps yourself.
+- Coding work is usually interdependent and parallelizes worse than research — prefer a sequential explore → change → review flow over many parallel coding agents. Read-only reconnaissance (before non-trivial changes) and review (after them) are the strongest fits for delegation.
+
+Every subagent tool accepts two control arguments:
   - \`background\` (default false): when false, the call blocks and the result is returned inline in this turn — use it when you need the answer to continue. When true, the subagent runs detached and its result arrives in a later turn — use it for fire-and-forget work or to run several subagents in parallel. After spawning a background subagent, end your turn; do not poll or wait — you are woken when it finishes.
   - \`fork\` (default false): when true, the subagent inherits this entire conversation as context — use it when the task only makes sense with the full history. When false, it runs isolated with just its own instructions and the task you provide — use it for self-contained work.`;
 
