@@ -1,14 +1,11 @@
 /**
- * P0 unit tests for pi-agentic-scout utility functions.
+ * P0 unit tests for pi-your-subagents utility functions.
  *
  * Pure functions — no LLM, no pi CLI, no network.
  * All tests run in milliseconds.
  */
 
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import {
   formatTokens,
   formatDuration,
@@ -17,15 +14,14 @@ import {
   formatToolPreview,
   extractTextFromContent,
   getFinalOutput,
-  readNonCommentContent,
-  buildScoutSummary,
+  buildSubagentSummary,
   throttle,
 } from "../extensions/utils";
-import type { ScoutResult } from "../extensions/utils";
+import type { SummaryResult } from "../extensions/utils";
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
-function makeScoutResult(overrides: Partial<ScoutResult> = {}): ScoutResult {
+function makeSubagentResult(overrides: Partial<SummaryResult> = {}): SummaryResult {
   return {
     task: "Examine ./src",
     exitCode: 0,
@@ -42,11 +38,7 @@ function makeScoutResult(overrides: Partial<ScoutResult> = {}): ScoutResult {
     },
     progress: {
       status: "completed",
-      recentTools: [],
-      toolCount: 0,
-      tokens: 0,
       durationMs: 0,
-      lastMessage: "",
     },
     ...overrides,
   };
@@ -380,74 +372,19 @@ describe("getFinalOutput", () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════
-// readNonCommentContent
+// buildSubagentSummary
 // ══════════════════════════════════════════════════════════════════════
 
-describe("readNonCommentContent", () => {
-  let tmpDir: string | null = null;
-
-  beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "scout-test-"));
-  });
-
-  afterEach(() => {
-    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
-  });
-
-  function write(name: string, content: string) {
-    fs.writeFileSync(path.join(tmpDir!, name), content, "utf-8");
-  }
-
-  function p(name: string) {
-    return path.join(tmpDir!, name);
-  }
-
-  it("returns null for non-existent file", () => {
-    expect(readNonCommentContent(p("nope.md"))).toBeNull();
-  });
-
-  it("returns null for file with only comments", () => {
-    write("only-comments.md", "# just a comment\n# another one\n");
-    expect(readNonCommentContent(p("only-comments.md"))).toBeNull();
-  });
-
-  it("returns null for file with only blank lines", () => {
-    write("blanks.md", "\n\n   \n");
-    expect(readNonCommentContent(p("blanks.md"))).toBeNull();
-  });
-
-  it("returns full content when non-comment lines exist", () => {
-    write("mixed.md", "# top comment\nreal instruction\n# another comment\nmore content\n");
-    expect(readNonCommentContent(p("mixed.md"))).toBe(
-      "# top comment\nreal instruction\n# another comment\nmore content",
-    );
-  });
-
-  it("returns content for file with no comments", () => {
-    write("plain.md", "just instructions\nno comments here\n");
-    expect(readNonCommentContent(p("plain.md"))).toBe("just instructions\nno comments here");
-  });
-
-  it("returns null when a comment line has whitespace but no content", () => {
-    write("edge.md", "#  \n  \n");
-    expect(readNonCommentContent(p("edge.md"))).toBeNull();
-  });
-});
-
-// ══════════════════════════════════════════════════════════════════════
-// buildScoutSummary
-// ══════════════════════════════════════════════════════════════════════
-
-describe("buildScoutSummary", () => {
+describe("buildSubagentSummary", () => {
   describe("success path", () => {
     it("includes target, scope, and report heading", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         messages: [assistantMsg("## Scout Report\n\nFound 5 files.")],
         usage: { input: 1000, output: 500, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 1 },
-        progress: { status: "completed", recentTools: [], toolCount: 3, tokens: 0, durationMs: 15000, lastMessage: "" },
+        progress: { status: "completed", durationMs: 15000 },
       });
 
-      const summary = buildScoutSummary(result, "./src", "auth flow");
+      const summary = buildSubagentSummary(result, "scout", "./src", "auth flow");
       expect(summary).toContain("The scout finished examining: ./src");
       expect(summary).toContain("Scope: auth flow");
       expect(summary).toContain("1 turn");
@@ -457,140 +394,128 @@ describe("buildScoutSummary", () => {
     });
 
     it("shows '(no findings)' when no assistant output", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         messages: [],
       });
 
-      const summary = buildScoutSummary(result, "./empty", "nothing");
+      const summary = buildSubagentSummary(result, "scout", "./empty", "nothing");
       expect(summary).toContain("(no findings)");
       expect(summary).not.toContain("## Scout Report");
     });
 
     it("omits stats when turns is 0", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         messages: [assistantMsg("report")],
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
       });
 
-      const summary = buildScoutSummary(result, "./x", "y");
+      const summary = buildSubagentSummary(result, "scout", "./x", "y");
       expect(summary).not.toContain("turn");
       expect(summary).not.toContain("Stats:");
     });
 
     it("omits duration when 0", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         messages: [assistantMsg("report")],
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 1 },
-        progress: { status: "completed", recentTools: [], toolCount: 0, tokens: 0, durationMs: 0, lastMessage: "" },
+        progress: { status: "completed", durationMs: 0 },
       });
 
-      const summary = buildScoutSummary(result, "./x", "y");
+      const summary = buildSubagentSummary(result, "scout", "./x", "y");
       expect(summary).not.toContain("Duration:");
     });
   });
 
   describe("error path", () => {
     it("includes failure message with target", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         exitCode: 1,
         stderr: "something broke",
       });
 
-      const summary = buildScoutSummary(result, "./broken", "debug");
+      const summary = buildSubagentSummary(result, "scout", "./broken", "debug");
       expect(summary).toContain("The scout failed while examining: ./broken");
       expect(summary).toContain("Scope: debug");
       expect(summary).toContain("Error: something broke");
     });
 
     it("prefers errorMessage over both stderr and progress.error", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         exitCode: 1,
         errorMessage: "explicit error",
         stderr: "raw stderr",
         progress: {
           status: "failed",
-          recentTools: [],
-          toolCount: 0,
-          tokens: 0,
           durationMs: 0,
-          lastMessage: "",
           error: "progress error",
         },
       });
 
-      const summary = buildScoutSummary(result, "./x", "y");
+      const summary = buildSubagentSummary(result, "scout", "./x", "y");
       expect(summary).toContain("Error: explicit error");
       expect(summary).not.toContain("raw stderr");
       expect(summary).not.toContain("progress error");
     });
 
     it("prefers progress.error over stderr when no errorMessage", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         exitCode: 1,
         stderr: "raw stderr",
         progress: {
           status: "failed",
-          recentTools: [],
-          toolCount: 0,
-          tokens: 0,
           durationMs: 0,
-          lastMessage: "",
           error: "progress error",
         },
       });
 
-      const summary = buildScoutSummary(result, "./x", "y");
+      const summary = buildSubagentSummary(result, "scout", "./x", "y");
       expect(summary).toContain("Error: progress error");
       expect(summary).not.toContain("raw stderr");
     });
 
     it("falls back to progress.error when no errorMessage or stderr", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         exitCode: 1,
         progress: {
           status: "failed",
-          recentTools: [],
-          toolCount: 0,
-          tokens: 0,
           durationMs: 0,
-          lastMessage: "",
           error: "progress error",
         },
       });
 
-      const summary = buildScoutSummary(result, "./x", "y");
+      const summary = buildSubagentSummary(result, "scout", "./x", "y");
       expect(summary).toContain("Error: progress error");
     });
 
     it("includes cancelled by user flag", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         exitCode: 1,
         stderr: "killed",
       });
 
-      const summary = buildScoutSummary(result, "./x", "y", true);
+      const summary = buildSubagentSummary(result, "scout", "./x", "y", true);
       expect(summary).toContain("Status: Canceled by user");
     });
 
     it("includes partial results when output exists", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         exitCode: 1,
         messages: [assistantMsg("partial findings")],
         stderr: "timeout",
       });
 
-      const summary = buildScoutSummary(result, "./x", "y");
+      const summary = buildSubagentSummary(result, "scout", "./x", "y");
       expect(summary).toContain("Partial results:");
       expect(summary).toContain("partial findings");
     });
 
     it("omits Partial results when no output", () => {
-      const result = makeScoutResult({
+      const result = makeSubagentResult({
         exitCode: 1,
         stderr: "timeout",
       });
 
-      const summary = buildScoutSummary(result, "./x", "y");
+      const summary = buildSubagentSummary(result, "scout", "./x", "y");
       expect(summary).not.toContain("Partial results:");
     });
   });

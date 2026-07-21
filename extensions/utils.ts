@@ -3,44 +3,6 @@
  * Shared across all subagent types.
  */
 
-import * as fs from "node:fs";
-
-// ── Types ─────────────────────────────────────────────────────────────
-
-export interface ScoutUsageStats {
-  input: number;
-  output: number;
-  cacheRead: number;
-  cacheWrite: number;
-  cost: number;
-  contextTokens: number;
-  contextWindow?: number;
-  turns: number;
-}
-
-export interface ScoutProgress {
-  status: "pending" | "running" | "completed" | "failed";
-  recentTools: Array<{ tool: string; args: string; toolCallId?: string; status: "running" | "done" }>;
-  toolCount: number;
-  tokens: number;
-  contextWindow?: number;
-  durationMs: number;
-  lastMessage: string;
-  error?: string;
-}
-
-export interface ScoutResult {
-  task: string;
-  exitCode: number;
-  messages: any[];
-  stderr: string;
-  usage: ScoutUsageStats;
-  model?: string;
-  stopReason?: string;
-  errorMessage?: string;
-  progress: ScoutProgress;
-}
-
 // ── Throttle ─────────────────────────────────────────────────────────
 
 export function throttle<T extends (...args: any[]) => void>(fn: T, ms: number): T {
@@ -171,21 +133,6 @@ export function getFinalOutput(messages: any[]): string {
   return "";
 }
 
-// ── File Reading ──────────────────────────────────────────────────────
-
-export function readNonCommentContent(filePath: string): string | null {
-  try {
-    if (!fs.existsSync(filePath)) return null;
-    const content = fs.readFileSync(filePath, "utf-8").trim();
-    const nonCommentLines = content
-      .split("\n")
-      .filter((line) => !line.startsWith("#") && line.trim());
-    return nonCommentLines.length > 0 ? content : null;
-  } catch {
-    return null;
-  }
-}
-
 // ── Summary Building ──────────────────────────────────────────────────
 
 export interface SummaryResult {
@@ -277,14 +224,4 @@ export function buildSubagentSummary(
   }
 
   return parts.join("\n");
-}
-
-/** Deprecated: use buildSubagentSummary instead. */
-export function buildScoutSummary(
-  result: SummaryResult,
-  target: string,
-  scope: string,
-  canceledByUser = false,
-): string {
-  return buildSubagentSummary(result, "scout", target, scope, canceledByUser);
 }

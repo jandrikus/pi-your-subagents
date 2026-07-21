@@ -21,7 +21,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   getMarkdownTheme,
 } from "@earendil-works/pi-coding-agent";
-import { Box, Container, Markdown, Spacer, Text, Key, matchesKey } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
 import type { ActiveSubagent as ActiveSubagentInfo } from "./control-panel";
@@ -41,14 +41,12 @@ import {
 } from "./config";
 import { registerFeedbackTools } from "./feedback-tools";
 import { runSubagent } from "./subagent-runner";
-import type { ForkOptions } from "./subagent-runner";
-import type { SubagentProgress, SubagentResult } from "./subagent-runner";
+import type { ForkOptions, SubagentResult } from "./subagent-runner";
 import {
   formatTokens,
   formatDuration,
   formatContextUsage,
   formatUsageStats,
-  extractTextFromContent,
   getFinalOutput,
   buildSubagentSummary,
 } from "./utils";

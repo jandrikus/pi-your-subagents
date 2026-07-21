@@ -24,7 +24,7 @@ export interface ActiveSubagent {
   abort: () => void;
 }
 
-export interface ScoutPanelOptions {
+export interface SubagentPanelOptions {
   theme: any;
   done: (result: string) => void;
 }
@@ -34,7 +34,7 @@ const PANEL_WIDTH = 68;
 export function createControlPanel(
   subagentConfigs: SubagentConfig[],
   activeSubagents: Map<string, ActiveSubagent>,
-  options: ScoutPanelOptions,
+  options: SubagentPanelOptions,
 ) {
   const { theme, done } = options;
   const hasRunning = activeSubagents.size > 0;

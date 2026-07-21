@@ -42,7 +42,7 @@ function writeFile(filePath: string, content: string): void {
   fs.writeFileSync(filePath, content, "utf-8");
 }
 
-function makeScoutConfig(overrides: Partial<SubagentConfig> = {}): SubagentConfig {
+function makeSubagentConfig(overrides: Partial<SubagentConfig> = {}): SubagentConfig {
   return {
     name: "scout",
     label: "Scout",
@@ -480,7 +480,7 @@ systemPrompt: "You are minimal."
 // ── buildSubagentArgs ───────────────────────────────────────────────
 
 describe("buildSubagentArgs", () => {
-  const baseConfig = makeScoutConfig();
+  const baseConfig = makeSubagentConfig();
 
   it("builds basic args without extensions", () => {
     const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", undefined, "test task");
@@ -678,7 +678,7 @@ describe("buildForkSubagentArgs", () => {
 
 describe("buildDeviationsBlock / buildForkUserMessage", () => {
   it("declares the allowlist in a parsable sentinel block", () => {
-    const cfg = makeScoutConfig({ name: "reviewer", tools: ["read", "grep"] });
+    const cfg = makeSubagentConfig({ name: "reviewer", tools: ["read", "grep"] });
     const block = buildDeviationsBlock(cfg);
     expect(block).toContain(`role="reviewer"`);
     expect(block).toContain("allowed-tools: read, grep");
@@ -686,12 +686,12 @@ describe("buildDeviationsBlock / buildForkUserMessage", () => {
   });
 
   it("omits the deviations block when unrestricted", () => {
-    const cfg = makeScoutConfig({ tools: [] });
+    const cfg = makeSubagentConfig({ tools: [] });
     expect(buildDeviationsBlock(cfg)).toBe("");
   });
 
   it("leading user message carries system prompt, deviations, and task", () => {
-    const cfg = makeScoutConfig({ tools: ["read"], replaceSystemPrompt: "You are Scout." });
+    const cfg = makeSubagentConfig({ tools: ["read"], replaceSystemPrompt: "You are Scout." });
     const msg = buildForkUserMessage(cfg, "examine ./src");
     expect(msg.startsWith("You are Scout.")).toBe(true);
     expect(msg).toContain("allowed-tools: read");
@@ -704,7 +704,7 @@ describe("buildDeviationsBlock / buildForkUserMessage", () => {
 
 describe("buildDefaultsGuideline", () => {
   it("describes foreground + isolated defaults", () => {
-    const g = buildDefaultsGuideline(makeScoutConfig({ name: "scout", fork: false, background: false }));
+    const g = buildDefaultsGuideline(makeSubagentConfig({ name: "scout", fork: false, background: false }));
     expect(g).toContain("`scout`");
     expect(g).toContain("foreground by default");
     expect(g).toContain("isolated by default");
@@ -712,7 +712,7 @@ describe("buildDefaultsGuideline", () => {
   });
 
   it("describes background + fork defaults when enabled", () => {
-    const g = buildDefaultsGuideline(makeScoutConfig({ name: "reviewer", fork: true, background: true }));
+    const g = buildDefaultsGuideline(makeSubagentConfig({ name: "reviewer", fork: true, background: true }));
     expect(g).toContain("`reviewer`");
     expect(g).toContain("background by default");
     expect(g).toContain("forks the parent conversation by default");
@@ -745,7 +745,7 @@ describe("serializeSessionBranch", () => {
 
 describe("assembleTask", () => {
   it("replaces simple placeholders", () => {
-    const config = makeScoutConfig({
+    const config = makeSubagentConfig({
       taskTemplate: "Target: {target}",
       parameters: [
         { name: "target", description: "What to examine", required: true },
@@ -759,7 +759,7 @@ describe("assembleTask", () => {
   });
 
   it("replaces multiple placeholders", () => {
-    const config = makeScoutConfig({
+    const config = makeSubagentConfig({
       taskTemplate: "Examine: {target}\n\nScope: {scope}",
       parameters: [
         { name: "target", description: "Target", required: true },
@@ -771,7 +771,7 @@ describe("assembleTask", () => {
   });
 
   it("appends optional params not in template", () => {
-    const config = makeScoutConfig({
+    const config = makeSubagentConfig({
       taskTemplate: "Examine: {target}",
       parameters: [
         { name: "target", description: "Target", required: true },
@@ -784,7 +784,7 @@ describe("assembleTask", () => {
   });
 
   it("removes unused optional placeholder blocks", () => {
-    const config = makeScoutConfig({
+    const config = makeSubagentConfig({
       taskTemplate: "Examine: {target}\n\nContext: {context}",
       parameters: [
         { name: "target", description: "Target", required: true },
@@ -797,7 +797,7 @@ describe("assembleTask", () => {
   });
 
   it("replaces ALL occurrences of a placeholder, not just the first", () => {
-    const config = makeScoutConfig({
+    const config = makeSubagentConfig({
       taskTemplate: "First: {target}\nSecond: {target}",
       parameters: [
         { name: "target", description: "Target", required: true },
@@ -809,7 +809,7 @@ describe("assembleTask", () => {
   });
 
   it("returns template unchanged when template has no placeholders", () => {
-    const config = makeScoutConfig({
+    const config = makeSubagentConfig({
       taskTemplate: "Do a thing.",
       parameters: [],
     });
@@ -818,7 +818,7 @@ describe("assembleTask", () => {
   });
 
   it("uses full description as label when it has no period", () => {
-    const config = makeScoutConfig({
+    const config = makeSubagentConfig({
       taskTemplate: "Examine: {target}",
       parameters: [
         { name: "target", description: "The target to examine", required: true },
