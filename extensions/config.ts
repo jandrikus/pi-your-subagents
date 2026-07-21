@@ -37,8 +37,16 @@ export interface SubagentConfig {
   extensions: string[]; // e.g. ["npm:pi-search-tool"]; empty = --no-extensions
   taskTemplate: string; // e.g. "Examine the following target: {target}\n\nScope: {scope}"
   parameters: SubagentParameter[];
-  /** System prompt for the subagent. Required — agents without one are skipped. */
-  systemPrompt: string;
+  /**
+   * Replaces pi's generated core prompt (persona + tools list + guidelines) via
+   * --system-prompt. Empty = keep pi's core. At least one of this or
+   * appendSystemPrompt must be non-empty, or the agent is skipped.
+   */
+  replaceSystemPrompt: string;
+  /** Appended after the core (or after replaceSystemPrompt) via --append-system-prompt. Empty = nothing extra. */
+  appendSystemPrompt: string;
+  /** Forward the parent agent's own --append-system-prompt into the child. Default true. */
+  includeParentAppendSystemPrompt: boolean;
   /**
    * Default for the `fork` arg. When true, the subagent forks the parent's
    * conversation (inherits full context, cache-preserving) instead of running
@@ -104,10 +112,21 @@ function parseAgentYaml(filePath: string): SubagentConfig | null {
 
     // Validate required fields
     if (typeof cfg.name !== "string" || typeof cfg.label !== "string") return null;
-    if (typeof cfg.systemPrompt !== "string") return null;
     if (!Array.isArray(cfg.parameters)) return null;
     if (!Array.isArray(cfg.promptGuidelines)) return null;
     if (cfg.tools !== undefined && !Array.isArray(cfg.tools)) return null;
+
+    // System prompt: `replaceSystemPrompt` → --system-prompt, `appendSystemPrompt`
+    // → --append-system-prompt. `systemPrompt` is the old single field, kept as a
+    // back-compat alias for appendSystemPrompt. At least one must be non-empty.
+    const replaceSystemPrompt = typeof cfg.replaceSystemPrompt === "string" ? cfg.replaceSystemPrompt : "";
+    const appendSystemPrompt =
+      typeof cfg.appendSystemPrompt === "string"
+        ? cfg.appendSystemPrompt
+        : typeof cfg.systemPrompt === "string"
+          ? (cfg.systemPrompt as string)
+          : "";
+    if (!replaceSystemPrompt.trim() && !appendSystemPrompt.trim()) return null;
 
     return {
       name: cfg.name as string,
@@ -124,7 +143,9 @@ function parseAgentYaml(filePath: string): SubagentConfig | null {
         description: p.description as string,
         required: p.required !== false,
       })),
-      systemPrompt: cfg.systemPrompt as string,
+      replaceSystemPrompt,
+      appendSystemPrompt,
+      includeParentAppendSystemPrompt: cfg.includeParentAppendSystemPrompt !== false,
       fork: cfg.fork === true,
       background: cfg.background === true,
     };
@@ -228,7 +249,8 @@ export const TASK_INLINE_LIMIT = 8000;
  */
 export function buildSubagentArgs(
   config: SubagentConfig,
-  promptPath: string,
+  replacePath: string | undefined,
+  appendPath: string | undefined,
   model: string | undefined,
   task: string,
   taskPath?: string,
@@ -263,8 +285,10 @@ export function buildSubagentArgs(
     args.push("--tools", [...config.tools, ...FEEDBACK_TOOL_NAMES].join(","));
   }
 
-  // System prompt
-  args.push("--append-system-prompt", promptPath);
+  // System prompt — replaceSystemPrompt swaps pi's generated core; appendPath
+  // (agent append + forwarded parent append + feedback usage) layers on top.
+  if (replacePath) args.push("--system-prompt", replacePath);
+  if (appendPath) args.push("--append-system-prompt", appendPath);
 
   // Model
   if (model) {
@@ -368,11 +392,22 @@ export function buildDeviationsBlock(config: SubagentConfig): string {
 }
 
 /**
+ * The agent's own instruction text. In fork mode the replace/append distinction
+ * is moot — the child inherits the parent's exact prompt prefix and the agent's
+ * instructions ride in the leading user message — so both fields are concatenated.
+ */
+export function agentPromptText(config: SubagentConfig): string {
+  return [config.replaceSystemPrompt, config.appendSystemPrompt]
+    .filter((s) => s && s.trim())
+    .join("\n\n");
+}
+
+/**
  * Builds the leading user message for a forked subagent:
  * the agent's system prompt + the tool deviations notice + the task.
  */
 export function buildForkUserMessage(config: SubagentConfig, task: string): string {
-  const parts: string[] = [config.systemPrompt.trim()];
+  const parts: string[] = [agentPromptText(config).trim()];
   const deviations = buildDeviationsBlock(config);
   if (deviations) parts.push(deviations);
   // submit/feedback are real, always-available tools in the forked child too —

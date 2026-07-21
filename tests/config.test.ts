@@ -58,7 +58,9 @@ function makeScoutConfig(overrides: Partial<SubagentConfig> = {}): SubagentConfi
       { name: "scope", description: "What to focus on", required: true },
       { name: "context", description: "Helpful context", required: false },
     ],
-    systemPrompt: "You are Scout, a reconnaissance agent.",
+    replaceSystemPrompt: "You are Scout, a reconnaissance agent.",
+    appendSystemPrompt: "",
+    includeParentAppendSystemPrompt: true,
     fork: false,
     background: false,
     ...overrides,
@@ -135,7 +137,7 @@ systemPrompt: "You are Scout."
     expect(configs[0].parameters).toHaveLength(2);
     expect(configs[0].parameters[0].name).toBe("target");
     expect(configs[0].parameters[0].required).toBe(true);
-    expect(configs[0].systemPrompt).toBe("You are Scout.");
+    expect(configs[0].appendSystemPrompt).toBe("You are Scout.");
   });
 
   it("loads .yaml extension as well", () => {
@@ -281,7 +283,7 @@ systemPrompt: "Local prompt"
     expect(configs[0].model).toBe("local-model");
     expect(configs[0].tools).toEqual(["read", "grep", "find", "ls", "write"]);
     expect(configs[0].promptSnippet).toBe("local scout");
-    expect(configs[0].systemPrompt).toBe("Local prompt");
+    expect(configs[0].appendSystemPrompt).toBe("Local prompt");
   });
 
   it("loads agents from both dirs when names don't collide", () => {
@@ -409,7 +411,7 @@ systemPrompt: "ok"
     expect(configs).toHaveLength(0);
   });
 
-  it("skips agents missing systemPrompt", () => {
+  it("skips agents missing both system prompts", () => {
     writeAgentYaml(globalDir, "nosystem.yml", `
 name: nosystem
 label: No System
@@ -471,7 +473,7 @@ systemPrompt: "You are minimal."
     expect(configs).toHaveLength(1);
     expect(configs[0].model).toBe("");
     expect(configs[0].extensions).toEqual([]);
-    expect(configs[0].systemPrompt).toBe("You are minimal.");
+    expect(configs[0].appendSystemPrompt).toBe("You are minimal.");
   });
 });
 
@@ -481,7 +483,7 @@ describe("buildSubagentArgs", () => {
   const baseConfig = makeScoutConfig();
 
   it("builds basic args without extensions", () => {
-    const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", undefined, "test task");
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", undefined, "test task");
     expect(args).toContain("--no-extensions");
     expect(args).toContain("--tools");
     // submit/feedback are always allowlisted on top of the declared tools.
@@ -493,7 +495,7 @@ describe("buildSubagentArgs", () => {
 
   it("adds extension flags when configured", () => {
     const cfg = { ...baseConfig, extensions: ["npm:pi-search-tool"] };
-    const args = buildSubagentArgs(cfg, "/tmp/prompt.md", undefined, "task");
+    const args = buildSubagentArgs(cfg, undefined, "/tmp/prompt.md", undefined, "task");
     expect(args).toContain("-e");
     expect(args).toContain("npm:pi-search-tool");
     // Discovery is always off now — declared extensions load via explicit -e.
@@ -502,7 +504,7 @@ describe("buildSubagentArgs", () => {
 
   it("loads the child extension and allowlists feedback/submit", () => {
     const args = buildSubagentArgs(
-      baseConfig, "/tmp/prompt.md", undefined, "task", undefined, "/abs/subagent-child.ts",
+      baseConfig, undefined, "/tmp/prompt.md", undefined, "task", undefined, "/abs/subagent-child.ts",
     );
     const eIdxs = args.flatMap((a, i) => (a === "-e" ? [i] : []));
     expect(eIdxs.some((i) => args[i + 1] === "/abs/subagent-child.ts")).toBe(true);
@@ -511,59 +513,74 @@ describe("buildSubagentArgs", () => {
   });
 
   it("adds model flag when provided", () => {
-    const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", "flash-model", "task");
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", "flash-model", "task");
     expect(args).toContain("--model");
     expect(args).toContain("flash-model");
   });
 
   it("inlines short tasks", () => {
-    const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", undefined, "short");
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", undefined, "short");
     expect(args).toContain("Task: short");
   });
 
   it("uses file reference for long tasks", () => {
     const longTask = "x".repeat(TASK_INLINE_LIMIT + 1);
-    const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", undefined, longTask, "/tmp/task.md");
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", undefined, longTask, "/tmp/task.md");
     expect(args).toContain("@/tmp/task.md");
     expect(args.some((a) => a.startsWith("Task:"))).toBe(false);
   });
 
   it("appends system prompt", () => {
-    const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", undefined, "task");
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", undefined, "task");
     expect(args).toContain("--append-system-prompt");
     expect(args).toContain("/tmp/prompt.md");
   });
 
+  it("replaces the core prompt when a replace path is given", () => {
+    const args = buildSubagentArgs(baseConfig, "/tmp/system.md", "/tmp/append.md", undefined, "task");
+    const sysIdx = args.indexOf("--system-prompt");
+    expect(sysIdx).toBeGreaterThanOrEqual(0);
+    expect(args[sysIdx + 1]).toBe("/tmp/system.md");
+    // append still layers on top of the replaced core.
+    const appIdx = args.indexOf("--append-system-prompt");
+    expect(args[appIdx + 1]).toBe("/tmp/append.md");
+  });
+
+  it("omits --system-prompt when no replace path", () => {
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/append.md", undefined, "task");
+    expect(args).not.toContain("--system-prompt");
+  });
+
   it("uses explicit tools from config", () => {
     const cfg = { ...baseConfig, tools: ["read", "write", "bash"] };
-    const args = buildSubagentArgs(cfg, "/tmp/prompt.md", undefined, "task");
+    const args = buildSubagentArgs(cfg, undefined, "/tmp/prompt.md", undefined, "task");
     const toolsIdx = args.indexOf("--tools");
     expect(args[toolsIdx + 1]).toBe("read,write,bash,submit,feedback");
   });
 
   it("omits --tools when tools is empty (unrestricted)", () => {
     const cfg = { ...baseConfig, tools: [] };
-    const args = buildSubagentArgs(cfg, "/tmp/prompt.md", undefined, "task");
+    const args = buildSubagentArgs(cfg, undefined, "/tmp/prompt.md", undefined, "task");
     expect(args).not.toContain("--tools");
   });
 
   it("inlines task exactly at TASK_INLINE_LIMIT", () => {
     const task = "x".repeat(TASK_INLINE_LIMIT);
-    const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", undefined, task);
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", undefined, task);
     expect(args.some((a) => a.startsWith("Task:"))).toBe(true);
     expect(args.some((a) => a.startsWith("@"))).toBe(false);
   });
 
   it("uses file reference for task exceeding TASK_INLINE_LIMIT by 1", () => {
     const task = "x".repeat(TASK_INLINE_LIMIT + 1);
-    const args = buildSubagentArgs(baseConfig, "/tmp/prompt.md", undefined, task, "/tmp/task.md");
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", undefined, task, "/tmp/task.md");
     expect(args.some((a) => a.startsWith("@"))).toBe(true);
     expect(args.some((a) => a.startsWith("Task:"))).toBe(false);
   });
 
   it("adds multiple extension flags", () => {
     const cfg = { ...baseConfig, extensions: ["npm:pi-search-tool", "npm:pi-write-tool"] };
-    const args = buildSubagentArgs(cfg, "/tmp/prompt.md", undefined, "task");
+    const args = buildSubagentArgs(cfg, undefined, "/tmp/prompt.md", undefined, "task");
     const extFlags = args.filter((a) => a === "-e");
     expect(extFlags).toHaveLength(2);
     expect(args).toContain("npm:pi-search-tool");
@@ -674,7 +691,7 @@ describe("buildDeviationsBlock / buildForkUserMessage", () => {
   });
 
   it("leading user message carries system prompt, deviations, and task", () => {
-    const cfg = makeScoutConfig({ tools: ["read"], systemPrompt: "You are Scout." });
+    const cfg = makeScoutConfig({ tools: ["read"], replaceSystemPrompt: "You are Scout." });
     const msg = buildForkUserMessage(cfg, "examine ./src");
     expect(msg.startsWith("You are Scout.")).toBe(true);
     expect(msg).toContain("allowed-tools: read");

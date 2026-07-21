@@ -244,7 +244,7 @@ export function buildSubagentSummary(
 
   if (isError) {
     parts.push(`The ${label} failed while examining: ${target}`);
-    parts.push(`Scope: ${scope}`);
+    if (scope) parts.push(`Scope: ${scope}`);
     if (canceledByUser) {
       parts.push(`Status: Canceled by user`);
     }
@@ -258,7 +258,7 @@ export function buildSubagentSummary(
     }
   } else {
     parts.push(`The ${label} finished examining: ${target}`);
-    parts.push(`Scope: ${scope}`);
+    if (scope) parts.push(`Scope: ${scope}`);
     if (result.usage.turns > 0) {
       const usageStr = formatUsageStats(result.usage, result.model);
       if (usageStr) parts.push(`Stats: ${usageStr}`);

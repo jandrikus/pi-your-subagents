@@ -107,6 +107,9 @@ interface SubagentDetails {
 
 const activeSubagents = new Map<string, ActiveSubagent>();
 let loadedConfigs: SubagentConfig[] = [];
+// The parent's own --append-system-prompt, captured each turn from
+// before_agent_start, so isolated subagents can inherit it (see runSubagent).
+let parentAppendSystemPrompt = "";
 
 // ── Main Extension ───────────────────────────────────────────────────
 
@@ -144,6 +147,9 @@ export default function (pi: ExtensionAPI) {
     // never accumulates and stays cache-stable. Only injected once at least one
     // subagent is registered, so a no-agents install adds nothing.
     pi.on("before_agent_start", (event: any) => {
+      // Capture the parent's raw append (not the assembled prompt, so it excludes
+      // the orchestration block below) for isolated subagents to inherit.
+      parentAppendSystemPrompt = event.systemPromptOptions?.appendSystemPrompt || "";
       if (loadedConfigs.length === 0) return undefined;
       return { systemPrompt: `${event.systemPrompt}\n\n${GENERAL_ORCHESTRATION}` };
     });
@@ -245,8 +251,12 @@ export default function (pi: ExtensionAPI) {
       promptGuidelines: [...config.promptGuidelines, buildDefaultsGuideline(config)],
       parameters: Type.Object(schemaFields),
       async execute(toolCallId: any, params: any, signal: any, _onUpdate: any, ctx: any) {
-        const systemPrompt = config.systemPrompt;
-        const model = config.model || undefined;
+        const parentAppend = parentAppendSystemPrompt;
+        // Empty model in YAML → inherit the parent agent's current model
+        // (ctx.model is what the parent is running right now).
+        const pm = ctx.model as any;
+        const parentModel = pm ? (pm.provider ? `${pm.provider}/${pm.id}` : pm.id) : undefined;
+        const model = config.model || parentModel;
         const startTime = Date.now();
         const task = assembleTask(config, params as Record<string, string>);
 
@@ -269,12 +279,9 @@ export default function (pi: ExtensionAPI) {
         if (effFork) {
           const sm = ctx.sessionManager;
           // Reuse the parent's exact provider/id so the forked child rebuilds the
-          // same request prefix the parent cached.
-          const m = ctx.model as any;
-          const parentModel = m
-            ? (m.provider ? `${m.provider}/${m.id}` : m.id)
-            : undefined;
-          const forkModel = config.model || parentModel; // cache parity: prefer parent's model
+          // same request prefix the parent cached. Already resolved above as `model`
+          // (config.model || parent's current model).
+          const forkModel = model;
           let source: string | undefined;
           let ephemeral = false;
 
@@ -342,7 +349,7 @@ export default function (pi: ExtensionAPI) {
           (async () => {
             try {
               const { result, widgetId } = await runSubagent(
-                config, systemPrompt, model, task,
+                config, parentAppend, model, task,
                 controller.signal, ctx.cwd, startTime, ctx.ui, forkOpts,
               );
 
@@ -389,7 +396,7 @@ export default function (pi: ExtensionAPI) {
 
           const statusLines = [
             `${config.label} started for: ${target}`,
-            `Scope: ${scope}`,
+            ...(scope ? [`Scope: ${scope}`] : []),
             "",
             `The ${config.name} is running in the background. Results will be delivered automatically when complete.`,
           ];
@@ -407,7 +414,7 @@ export default function (pi: ExtensionAPI) {
         // ── Foreground mode (default): block, return the result inline ──
         try {
           const { result, widgetId } = await runSubagent(
-            config, systemPrompt, model, task,
+            config, parentAppend, model, task,
             controller.signal, ctx.cwd, startTime, ctx.ui, forkOpts,
           );
 

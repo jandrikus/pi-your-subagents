@@ -166,7 +166,7 @@ export interface ForkOptions {
 
 export async function runSubagent(
   config: SubagentConfig,
-  systemPrompt: string,
+  parentAppend: string,
   model: string | undefined,
   task: string,
   signal: AbortSignal | undefined,
@@ -433,15 +433,23 @@ export async function runSubagent(
         };
       } else {
         // ── Isolated mode (default): ephemeral child, specialized system prompt ──
-        // Append the submit/feedback usage to the system prompt — fresh session,
-        // so no cache-parity concern (unlike fork mode, where it rides the user
-        // message instead).
-        const promptPath = path.join(tempDir, "prompt.md");
-        await fs.promises.writeFile(
-          promptPath,
-          `${systemPrompt}\n\n${FEEDBACK_USAGE}`,
-          { encoding: "utf-8", mode: 0o600 },
-        );
+        // replaceSystemPrompt → --system-prompt (swaps pi's generated core).
+        // Everything else layers via --append-system-prompt: the agent's
+        // appendSystemPrompt, the forwarded parent append (opt-out per agent),
+        // then the always-on submit/feedback usage. Fresh session, so no
+        // cache-parity concern (unlike fork mode, where it rides the user message).
+        let replacePath: string | undefined;
+        if (config.replaceSystemPrompt.trim()) {
+          replacePath = path.join(tempDir, "system.md");
+          await fs.promises.writeFile(replacePath, config.replaceSystemPrompt, { encoding: "utf-8", mode: 0o600 });
+        }
+
+        const appendParts: string[] = [];
+        if (config.appendSystemPrompt.trim()) appendParts.push(config.appendSystemPrompt.trim());
+        if (config.includeParentAppendSystemPrompt && parentAppend.trim()) appendParts.push(parentAppend.trim());
+        appendParts.push(FEEDBACK_USAGE);
+        const appendPath = path.join(tempDir, "append.md");
+        await fs.promises.writeFile(appendPath, appendParts.join("\n\n"), { encoding: "utf-8", mode: 0o600 });
 
         let taskPath: string | undefined;
         if (task.length > TASK_INLINE_LIMIT) {
@@ -449,7 +457,7 @@ export async function runSubagent(
           await fs.promises.writeFile(taskPath, `Task: ${task}`, { encoding: "utf-8", mode: 0o600 });
         }
 
-        args = buildSubagentArgs(config, promptPath, model, task, taskPath, CHILD_EXTENSION_PATH);
+        args = buildSubagentArgs(config, replacePath, appendPath, model, task, taskPath, CHILD_EXTENSION_PATH);
       }
 
       const spawnArgs = [piBin.command, ...piBin.baseArgs, ...args];

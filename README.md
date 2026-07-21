@@ -40,14 +40,44 @@ model: ""            # empty = use parent model
 extensions: []       # empty = no extensions
 fork: false          # default for the `fork` arg (see Execution Modes)
 background: false    # default for the `background` arg (see Execution Modes)
+includeParentAppendSystemPrompt: true  # forward the parent's append (see System Prompt)
 taskTemplate: "Do X: {param1}"
 parameters:
   - name: param1
     description: "What param1 means"
     required: true
-systemPrompt: >
-  System prompt for the agent when spawned.
+# At least one of the two below is required (see System Prompt):
+replaceSystemPrompt: >
+  System prompt that replaces pi's generated core.
+# appendSystemPrompt: >
+#   ...or text appended on top of pi's core instead.
 ```
+
+## System Prompt
+
+pi builds a child's system prompt in layers: its own generated **core** (persona
++ tools list + guidelines) first, then any append, then project context files
+(`CLAUDE.md`/`AGENTS.md`) and the cwd. Two YAML fields decide where an agent's
+instructions sit in that stack — **at least one is required**:
+
+| Field | pi flag | Effect |
+|-------|---------|--------|
+| `replaceSystemPrompt` | `--system-prompt` | **Replaces** pi's generated core. Use for specialized agents (recon, review, advice) whose own identity should fully define them — pi's generic "coding assistant" persona is noise for them. Tools still work: their schemas reach the model via the API, independent of this text. |
+| `appendSystemPrompt` | `--append-system-prompt` | **Appends** on top of pi's core. Use for general-purpose workers that benefit from pi's built-in tool guidance. |
+
+You may set both (replace the core **and** append extra). The legacy single field
+`systemPrompt` is still accepted as an alias for `appendSystemPrompt`.
+
+### Inheriting the parent's append
+
+`includeParentAppendSystemPrompt` (default **`true`**) forwards the parent agent's
+own `--append-system-prompt` into the child, so a subagent picks up the same
+operating instructions the parent runs with. Set it `false` to isolate the child
+from the parent's append. Project context files like `CLAUDE.md` load into the
+child automatically either way.
+
+This applies to **isolated** runs. In **fork** mode the child already inherits the
+parent's entire prompt prefix verbatim, so the setting is moot.
 
 ## Execution Modes
 
@@ -126,7 +156,8 @@ the system-prompt tool roster — which keeps a forked child's system prompt
 byte-identical to the parent's. The parent registers the same hidden pair so the
 cached tool-definition block matches too, preserving fork-mode prompt-cache
 parity. Forked children are told about the tools via the leading user message;
-isolated children via their appended system prompt.
+isolated children via their appended system prompt (whether the agent replaces
+or appends the core — see System Prompt).
 
 ## Installation
 
