@@ -40,6 +40,7 @@ model: ""            # empty = use parent model
 extensions: []       # empty = no extensions
 fork: false          # default for the `fork` arg (see Execution Modes)
 background: false    # default for the `background` arg (see Execution Modes)
+thinking: ""         # default thinking level: off, minimal, low, medium, high, xhigh, max (see Execution Modes); "" = inherit parent's
 includeParentAppendSystemPrompt: true  # forward the parent's append (see System Prompt)
 taskTemplate: "Do X: {param1}"
 parameters:
@@ -81,9 +82,10 @@ parent's entire prompt prefix verbatim, so the setting is moot.
 
 ## Execution Modes
 
-Every agent tool exposes two reserved boolean arguments. The parent LLM can set
-them per call; the value falls back to the agent's YAML default (`fork` /
-`background`, both `false`) when omitted.
+Every agent tool exposes two reserved boolean arguments plus one string argument.
+The parent LLM can set them per call; the value falls back to the agent's YAML
+default (`fork` / `background`, both `false`; `thinking` empty = inherit the
+parent's level) when omitted.
 
 ### `background`
 
@@ -120,6 +122,14 @@ When the parent session has no file on disk (ephemeral), the in-memory branch is
 serialized to a temporary session and used as the fork source; the forked child
 then also stays ephemeral. Otherwise the forked session is persisted alongside
 the parent and is browsable via `/resume`.
+
+### `thinking`
+
+The reasoning/thinking level for the run — `off`, `minimal`, `low`, `medium`,
+`high`, `xhigh`, or `max`. Configured in YAML as the agent's default; the parent
+LLM can override it per call. An empty value (default) inherits the parent's
+current level — no `--thinking` flag is passed. Raise it for hard analysis, low
+it for quick recon or to save tokens.
 
 ## Reporting back: `submit` & `feedback`
 

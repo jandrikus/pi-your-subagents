@@ -63,6 +63,7 @@ function makeSubagentConfig(overrides: Partial<SubagentConfig> = {}): SubagentCo
     includeParentAppendSystemPrompt: true,
     fork: false,
     background: false,
+    thinking: "",
     ...overrides,
   };
 }
@@ -586,6 +587,40 @@ describe("buildSubagentArgs", () => {
     expect(args).toContain("npm:pi-search-tool");
     expect(args).toContain("npm:pi-write-tool");
   });
+
+  it("adds --thinking when config.thinking is set", () => {
+    const cfg = { ...baseConfig, thinking: "high" };
+    const args = buildSubagentArgs(cfg, undefined, "/tmp/prompt.md", undefined, "task");
+    const idx = args.indexOf("--thinking");
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe("high");
+  });
+
+  it("adds --thinking from the explicit arg, overriding config.thinking", () => {
+    const cfg = { ...baseConfig, thinking: "low" };
+    const args = buildSubagentArgs(cfg, undefined, "/tmp/prompt.md", undefined, "task", undefined, undefined, "max");
+    const idx = args.indexOf("--thinking");
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe("max");
+  });
+
+  it("omits --thinking when not set (inherits the parent's level)", () => {
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", undefined, "task");
+    expect(args).not.toContain("--thinking");
+  });
+
+  it("falls back to the YAML default when the per-call value is invalid", () => {
+    const cfg = { ...baseConfig, thinking: "high" };
+    const args = buildSubagentArgs(cfg, undefined, "/tmp/prompt.md", undefined, "task", undefined, undefined, "hihg");
+    const idx = args.indexOf("--thinking");
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe("high");
+  });
+
+  it("omits --thinking when both config and per-call values are invalid/empty", () => {
+    const args = buildSubagentArgs(baseConfig, undefined, "/tmp/prompt.md", undefined, "task", undefined, undefined, " ultra ");
+    expect(args).not.toContain("--thinking");
+  });
 });
 
 // ── fork: YAML parsing ──────────────────────────────────────────────
@@ -641,6 +676,75 @@ systemPrompt: "ok"
     expect(configs[0].fork).toBe(true);
     expect(configs[0].background).toBe(true);
   });
+
+  it("defaults thinking to empty (inherit parent) when omitted", () => {
+    writeAgentYaml(globalDir, "scout.yml", `
+name: scout
+label: Scout
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs[0].thinking).toBe("");
+  });
+
+  it("parses a thinking level", () => {
+    writeAgentYaml(globalDir, "reviewer.yml", `
+name: reviewer
+label: Reviewer
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+thinking: high
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs[0].thinking).toBe("high");
+  });
+
+  it("trims and validates an invalid thinking level to empty (inherit parent)", () => {
+    writeAgentYaml(globalDir, "reviewer.yml", `
+name: reviewer
+label: Reviewer
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+thinking: "  high  "
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+    const configs = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs[0].thinking).toBe("high");
+
+    writeAgentYaml(globalDir, "reviewer.yml", `
+name: reviewer
+label: Reviewer
+promptSnippet: ""
+promptGuidelines: []
+tools: [read]
+model: ""
+extensions: []
+thinking: hihg
+taskTemplate: ""
+parameters: []
+systemPrompt: "ok"
+`);
+    const configs2 = loadAllAgentConfigs(globalDir, localDir);
+    expect(configs2[0].thinking).toBe("");
+  });
 });
 
 // ── fork: builders ──────────────────────────────────────────────────
@@ -673,6 +777,14 @@ describe("buildForkSubagentArgs", () => {
     const args = buildForkSubagentArgs("/p.jsonl", false, undefined, long, "/tmp/msg.md");
     expect(args).toContain("@/tmp/msg.md");
     expect(args).not.toContain(long);
+  });
+
+  it("adds --thinking when set, and omits it when not", () => {
+    const set = buildForkSubagentArgs("/p.jsonl", false, undefined, "hi", undefined, "xhigh");
+    expect(set).toContain("--thinking");
+    expect(set[set.indexOf("--thinking") + 1]).toBe("xhigh");
+    const unset = buildForkSubagentArgs("/p.jsonl", false, undefined, "hi");
+    expect(unset).not.toContain("--thinking");
   });
 });
 
@@ -716,6 +828,17 @@ describe("buildDefaultsGuideline", () => {
     expect(g).toContain("`reviewer`");
     expect(g).toContain("background by default");
     expect(g).toContain("forks the parent conversation by default");
+  });
+
+  it("mentions inheriting the parent's thinking level by default", () => {
+    const g = buildDefaultsGuideline(makeSubagentConfig({ name: "scout", thinking: "" }));
+    expect(g).toContain("inherits the parent's thinking level by default");
+    expect(g).toContain("`thinking`");
+  });
+
+  it("mentions the agent's configured thinking level", () => {
+    const g = buildDefaultsGuideline(makeSubagentConfig({ name: "scout", thinking: "xhigh" }));
+    expect(g).toContain("thinks at level `xhigh` by default");
   });
 });
 

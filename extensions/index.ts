@@ -37,6 +37,7 @@ import {
   buildForkUserMessage,
   buildDefaultsGuideline,
   serializeSessionBranch,
+  normalizeThinkingLevel,
   FEEDBACK_TOOL_NAMES,
 } from "./config";
 import { registerFeedbackTools } from "./feedback-tools";
@@ -73,9 +74,10 @@ When to delegate vs. do it yourself:
 - Match fan-out to the task: one subagent for a focused lookup, two-to-four for a direct comparison, more only for genuinely broad research. Do not spawn a swarm for simple work, and do not delegate something you could answer in a couple of steps yourself.
 - Coding work is usually interdependent and parallelizes worse than research — prefer a sequential explore → change → review flow over many parallel coding agents. Read-only reconnaissance (before non-trivial changes) and review (after them) are the strongest fits for delegation.
 
-Every subagent tool accepts two control arguments:
+Every subagent tool accepts three control arguments:
   - \`background\` (default false): when false, the call blocks and the result is returned inline in this turn — use it when you need the answer to continue. When true, the subagent runs detached and its result arrives in a later turn — use it for fire-and-forget work or to run several subagents in parallel. After spawning a background subagent, end your turn; do not poll or wait — you are woken when it finishes.
-  - \`fork\` (default false): when true, the subagent inherits this entire conversation as context — use it when the task only makes sense with the full history. When false, it runs isolated with just its own instructions and the task you provide — use it for self-contained work.`;
+  - \`fork\` (default false): when true, the subagent inherits this entire conversation as context — use it when the task only makes sense with the full history. When false, it runs isolated with just its own instructions and the task you provide — use it for self-contained work.
+  - \`thinking\` (default: the agent's YAML \`thinking\` level, or inherit the parent's): sets the reasoning/thinking level for this subagent's run — \`off\`, \`minimal\`, \`low\`, \`medium\`, \`high\`, \`xhigh\`, or \`max\`. Raise it (\`high\`/\`xhigh\`/\`max\`) for hard analysis, lower it (\`low\`/\`minimal\`/\`off\`) for quick recon or cost savings.`;
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -236,6 +238,13 @@ export default function (pi: ExtensionAPI) {
           `and returning inline. Default: ${config.background}.`,
       }));
     }
+    if (!("thinking" in schemaFields)) {
+      schemaFields.thinking = Type.Optional(Type.String({
+        description:
+          `Reasoning/thinking level for this run: off, minimal, low, medium, high, xhigh, or max. ` +
+          `Default: ${config.thinking || "inherit the parent's level"}.`,
+      }));
+    }
 
     const toolName = config.name;
 
@@ -262,6 +271,13 @@ export default function (pi: ExtensionAPI) {
         const effFork = typeof params.fork === "boolean" ? params.fork : config.fork;
         const effBackground =
           typeof params.background === "boolean" ? params.background : config.background;
+        // Reserved `thinking` control arg — only consumed when the agent does not
+        // declare its own `thinking` task parameter (a string could otherwise be
+        // a legitimate task param, unlike the boolean fork/background controls).
+        const declaresThinkingParam = config.parameters.some((p) => p.name === "thinking");
+        const perCallThinking = normalizeThinkingLevel(typeof params.thinking === "string" ? params.thinking : "");
+        const effThinking =
+          !declaresThinkingParam && perCallThinking ? perCallThinking : config.thinking;
 
         // Determine "scope" for control panel display — best effort from params
         const scope = params.scope || params.context || "";
@@ -319,6 +335,7 @@ export default function (pi: ExtensionAPI) {
               allowedTools: config.tools,
               role: config.name,
               userMessage: buildForkUserMessage(config, task),
+              thinking: effThinking,
             };
           }
         }
@@ -347,7 +364,7 @@ export default function (pi: ExtensionAPI) {
           (async () => {
             try {
               const { result, widgetId } = await runSubagent(
-                config, parentAppend, model, task,
+                config, parentAppend, model, effThinking, task,
                 controller.signal, ctx.cwd, startTime, ctx.ui, forkOpts,
               );
 
@@ -412,7 +429,7 @@ export default function (pi: ExtensionAPI) {
         // ── Foreground mode (default): block, return the result inline ──
         try {
           const { result, widgetId } = await runSubagent(
-            config, parentAppend, model, task,
+            config, parentAppend, model, effThinking, task,
             controller.signal, ctx.cwd, startTime, ctx.ui, forkOpts,
           );
 

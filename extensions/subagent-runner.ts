@@ -154,6 +154,8 @@ export interface ForkOptions {
   ephemeral: boolean;
   /** Model to run with — default the parent's, to keep the cache prefix aligned. */
   model?: string;
+  /** Thinking level for the run (off/minimal/low/medium/high/xhigh/max); empty = inherit the parent's. */
+  thinking?: string;
   /** Allowed tool names. Empty = unrestricted (no guard). */
   allowedTools: string[];
   /** Agent name, surfaced to the child as PI_SUBAGENT_ROLE. */
@@ -168,6 +170,7 @@ export async function runSubagent(
   config: SubagentConfig,
   parentAppend: string,
   model: string | undefined,
+  thinking: string | undefined,
   task: string,
   signal: AbortSignal | undefined,
   cwd: string,
@@ -421,6 +424,7 @@ export async function runSubagent(
           fork.model,
           fork.userMessage,
           messagePath,
+          fork.thinking,
         );
         spawnEnv = {
           ...process.env,
@@ -457,7 +461,7 @@ export async function runSubagent(
           await fs.promises.writeFile(taskPath, `Task: ${task}`, { encoding: "utf-8", mode: 0o600 });
         }
 
-        args = buildSubagentArgs(config, replacePath, appendPath, model, task, taskPath, CHILD_EXTENSION_PATH);
+        args = buildSubagentArgs(config, replacePath, appendPath, model, task, taskPath, CHILD_EXTENSION_PATH, thinking);
       }
 
       const spawnArgs = [piBin.command, ...piBin.baseArgs, ...args];

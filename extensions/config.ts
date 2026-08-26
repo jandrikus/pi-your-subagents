@@ -59,6 +59,31 @@ export interface SubagentConfig {
    * blocks and returns the result inline. The parent LLM can override per call.
    */
   background: boolean;
+  /**
+   * Default thinking (reasoning) level, passed to the child via `--thinking`.
+   * One of: off, minimal, low, medium, high, xhigh, max. Empty (default) =
+   * inherit the parent's current level (no `--thinking` flag). The parent LLM
+   * can override per call via the reserved `thinking` control arg.
+   */
+  thinking: string;
+}
+
+// ── Thinking Level ───────────────────────────────────────────────────
+
+/** Valid reasoning/thinking levels a subagent child can run at (pi `--thinking`). */
+export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
+
+/**
+ * Trims and returns a thinking level if it is one of the known levels, else "".
+ * Used both at YAML-parse time (so a bad `thinking` value degrades to "inherit
+ * parent" rather than reaching the child's `--thinking` flag) and when emitting
+ * the flag, so an invalid per-call value never reaches the child CLI.
+ */
+export function normalizeThinkingLevel(level: unknown): string {
+  if (typeof level !== "string") return "";
+  const t = level.trim();
+  return (THINKING_LEVELS as readonly string[]).includes(t) ? t : "";
 }
 
 // ── Extension Settings ───────────────────────────────────────────────
@@ -148,6 +173,7 @@ function parseAgentYaml(filePath: string): SubagentConfig | null {
       includeParentAppendSystemPrompt: cfg.includeParentAppendSystemPrompt !== false,
       fork: cfg.fork === true,
       background: cfg.background === true,
+      thinking: normalizeThinkingLevel(cfg.thinking),
     };
   } catch {
     return null;
@@ -241,11 +267,14 @@ export const TASK_INLINE_LIMIT = 8000;
 /**
  * Builds the `pi` CLI argument array for spawning a subagent child process.
  *
- * @param config      SubagentConfig (tools, extensions, taskTemplate)
- * @param promptPath  Absolute path to the system prompt temp file
- * @param model       Optional model override
- * @param task        The full assembled task string
- * @param taskPath    If task is long, path to the already-written task file
+ * @param config            SubagentConfig (tools, extensions, taskTemplate)
+ * @param replacePath       Absolute path to the system prompt temp file (--system-prompt)
+ * @param appendPath        Absolute path to the appended prompt temp file (--append-system-prompt)
+ * @param model             Optional model override
+ * @param task              The full assembled task string
+ * @param taskPath          If task is long, path to the already-written task file
+ * @param childExtensionPath Path to the lean child extension (feedback/submit tools)
+ * @param thinking          Optional reasoning/thinking level (--thinking); empty = inherit the parent's
  */
 export function buildSubagentArgs(
   config: SubagentConfig,
@@ -255,6 +284,7 @@ export function buildSubagentArgs(
   task: string,
   taskPath?: string,
   childExtensionPath?: string,
+  thinking?: string,
 ): string[] {
   const args: string[] = [
     "--mode", "json",
@@ -293,6 +323,15 @@ export function buildSubagentArgs(
   // Model
   if (model) {
     args.push("--model", model);
+  }
+
+  // Thinking / reasoning level — empty means inherit the parent's (no flag),
+  // like the parent would do if it omitted `--thinking`. Validate so a bad
+  // per-call value never reaches the child's `--thinking` (which would warn
+  // on stderr and degrade the widget state). Falls back to the YAML default.
+  const effThinking = normalizeThinkingLevel(thinking) || config.thinking;
+  if (effThinking) {
+    args.push("--thinking", effThinking);
   }
 
   // Task
@@ -373,7 +412,10 @@ export function buildDefaultsGuideline(config: SubagentConfig): string {
   const fk = config.fork
     ? "forks the parent conversation by default (it inherits the full context)"
     : "runs isolated by default (it gets only its own instructions and the task you provide)";
-  return `The \`${config.name}\` subagent ${bg}, and ${fk}. Override per call with the \`background\` and \`fork\` arguments.`;
+  const th = config.thinking
+    ? `thinks at level \`${config.thinking}\` by default`
+    : "inherits the parent's thinking level by default";
+  return `The \`${config.name}\` subagent ${bg}, ${fk}, and ${th}. Override per call with the \`background\`, \`fork\`, and \`thinking\` arguments.`;
 }
 
 /** Sentinel-wrapped, parsable block telling the forked agent its real constraints. */
@@ -428,6 +470,7 @@ export function buildForkUserMessage(config: SubagentConfig, task: string): stri
  * @param model         Model to run with (default: parent's, for cache parity)
  * @param message       The leading user message
  * @param messagePath   If the message is long, path to the already-written file
+ * @param thinking      Optional reasoning/thinking level (--thinking); empty = inherit the parent's
  */
 export function buildForkSubagentArgs(
   source: string,
@@ -435,11 +478,16 @@ export function buildForkSubagentArgs(
   model: string | undefined,
   message: string,
   messagePath?: string,
+  thinking?: string,
 ): string[] {
   const args: string[] = ["--mode", "json", "-p", "--fork", source];
 
   if (ephemeral) args.push("--no-session");
   if (model) args.push("--model", model);
+  // Thinking only alters the request's reasoning parameters, not the prompt
+  // prefix, so it keeps the forked child cache-compatible with the parent.
+  const effThinking = normalizeThinkingLevel(thinking);
+  if (effThinking) args.push("--thinking", effThinking);
 
   if (message.length > TASK_INLINE_LIMIT && messagePath) {
     args.push(`@${messagePath}`);
