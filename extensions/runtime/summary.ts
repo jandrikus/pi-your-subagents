@@ -22,11 +22,28 @@ export function finalOutput(result: Pick<SubagentResult, "submittedText" | "mess
   return result.submittedText?.trim() || getFinalOutput(result.messages);
 }
 
-/** Caps a deliverable so one subagent cannot flood the parent's context. */
+/**
+ * Caps a deliverable so one subagent cannot flood the parent's context.
+ *
+ * Always says so when it cuts. `truncateHead` returns bare content with no
+ * marker, so without this the orchestrator reads a report that stops mid
+ * sentence as if it were complete, and a report whose conclusion sits at the
+ * end loses exactly the part that mattered. A single line over the byte cap
+ * truncates to nothing at all, so fall back to a hard slice rather than hand
+ * back an empty report.
+ */
 export function capOutput(text: string): string {
   if (text.length <= DEFAULT_MAX_BYTES) return text;
   const truncation = truncateHead(text, { maxLines: DEFAULT_MAX_LINES, maxBytes: DEFAULT_MAX_BYTES });
-  return truncation.truncated ? truncation.content : text;
+  if (!truncation.truncated) return text;
+  const kept = truncation.content || text.slice(0, DEFAULT_MAX_BYTES);
+  return [
+    kept,
+    "",
+    `[Truncated. The report was ${text.length} characters and was cut to fit; ` +
+      "everything the subagent put after this point, including any conclusion, is missing. " +
+      "Do not treat this as the complete report. Re-run with a narrower task if you need the rest.]",
+  ].join("\n");
 }
 
 export function buildRunSummary(result: SubagentResult, ctx: SummaryContext): string {
@@ -71,6 +88,13 @@ export function buildRunSummary(result: SubagentResult, ctx: SummaryContext): st
     parts.push("Note: the subagent never called `submit`; the text below is its last message.");
   }
   parts.push("");
-  parts.push(output ? `## ${title} Report\n\n${output}` : "(no findings)");
+  // NOT "(no findings)": empty output means the subagent returned nothing, which
+  // is a failed run, not a clean bill of health. Saying otherwise invites the
+  // orchestrator to report "nothing to fix" on the strength of no data at all.
+  parts.push(
+    output
+      ? `## ${title} Report\n\n${output}`
+      : `(The ${ctx.label} produced no output. It returned nothing; this is NOT a finding that there was nothing to report. Treat the task as not done.)`,
+  );
   return parts.join("\n");
 }

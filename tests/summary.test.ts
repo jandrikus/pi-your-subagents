@@ -66,8 +66,11 @@ describe("buildRunSummary", () => {
     expect(buildRunSummary(result, ctx)).toContain("never called `submit`");
   });
 
-  it("says so when there was no output at all", () => {
-    expect(buildRunSummary(makeResult(), ctx)).toContain("(no findings)");
+  it("calls empty output a non-result, not a clean bill of health", () => {
+    const summary = buildRunSummary(makeResult(), ctx);
+    expect(summary).toContain("produced no output");
+    expect(summary).toContain("NOT a finding");
+    expect(summary).not.toContain("no findings");
   });
 
   it("leads with feedback and points at the saved run", () => {
@@ -107,5 +110,18 @@ describe("capOutput", () => {
     const huge = "line\n".repeat(200_000);
     const capped = capOutput(huge);
     expect(capped.length).toBeLessThan(huge.length);
+  });
+
+  it("tells the orchestrator that it cut, so a partial report is not read as complete", () => {
+    const capped = capOutput("line\n".repeat(200_000));
+    expect(capped).toContain("[Truncated.");
+    expect(capped).toContain("Do not treat this as the complete report");
+  });
+
+  it("keeps a prefix when one oversized line would otherwise truncate to nothing", () => {
+    const oneLine = "x".repeat(500_000);
+    const capped = capOutput(oneLine);
+    expect(capped.startsWith("xxxx")).toBe(true);
+    expect(capped).toContain("[Truncated.");
   });
 });
