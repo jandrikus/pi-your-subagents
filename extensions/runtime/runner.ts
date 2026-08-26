@@ -403,21 +403,28 @@ async function prepareLaunch(request: RunRequest, tempDir: string): Promise<Laun
     return file;
   };
 
-  const replacePromptPath = config.replaceSystemPrompt.trim()
-    ? await write("system.md", config.replaceSystemPrompt)
-    : undefined;
-  const appendPromptPath = await write("append.md", buildIsolatedAppendPrompt(config, request.parentAppend));
+  // Empty when the agent appends nothing and forwards nothing: pass no flag at
+  // all rather than point pi at an empty file.
+  const append = buildIsolatedAppendPrompt(config, request.parentAppend);
+  const appendPromptPath = append.trim() ? await write("append.md", append) : undefined;
+  // The identity is applied by the child extension in `before_agent_start`, not
+  // via --system-prompt, so pi still builds its tool roster and guidelines.
+  const identityPath = config.identity.trim() ? await write("identity.md", config.identity.trim()) : undefined;
 
   return {
     args: buildIsolatedArgs({
       config,
-      replacePromptPath,
       appendPromptPath,
       model: request.model,
       thinking: request.thinking,
       childExtensionPath: CHILD_EXTENSION_PATH,
     }),
-    env: process.env,
+    env: {
+      ...process.env,
+      PI_SUBAGENT_ROLE: config.name,
+      ...(identityPath ? { PI_SUBAGENT_IDENTITY_FILE: identityPath } : {}),
+      ...(config.piDocs ? { PI_SUBAGENT_PI_DOCS: "1" } : {}),
+    },
     message: `Task: ${request.task}`,
   };
 }

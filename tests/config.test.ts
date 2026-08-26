@@ -31,7 +31,7 @@ parameters:
   - name: target
     description: What to examine
     required: true
-replaceSystemPrompt: You are Scout.
+identity: You are Scout.
 `;
 
 function writeAgent(dir: string, file: string, content: string): void {
@@ -71,15 +71,13 @@ describe("parseAgentConfig", () => {
     expect(config.timeoutMs).toBe(0);
   });
 
-  it("accepts `systemPrompt` as a legacy alias for the append", () => {
-    const config = parse(`
-name: a
-label: A
-parameters: []
-systemPrompt: legacy text
-`);
-    expect(config.appendSystemPrompt).toBe("legacy text");
-    expect(config.replaceSystemPrompt).toBe("");
+  it("rejects both removed prompt fields by name", () => {
+    expect(() => parse(`name: a\nlabel: A\nparameters: []\nsystemPrompt: legacy text`)).toThrow(
+      /`systemPrompt` is no longer supported/,
+    );
+    expect(() => parse(`name: a\nlabel: A\nparameters: []\nreplaceSystemPrompt: x`)).toThrow(
+      /`replaceSystemPrompt` is no longer supported/,
+    );
   });
 
   it("parses fork/background/thinking and per-agent limits", () => {
@@ -106,18 +104,22 @@ idleTimeoutMs: 45000
   });
 
   it("rejects a document with no system prompt at all", () => {
-    expect(() => parse(`name: a\nlabel: A\nparameters: []`)).toThrow(/replaceSystemPrompt/);
+    // No prompt fields at all is legal now: the agent simply runs as plain pi.
+    expect(parse(`name: a\nlabel: A\nparameters: []`).identity).toBe("");
+    expect(() => parse(`name: a\nlabel: A\nparameters: []\nreplaceSystemPrompt: x`)).toThrow(
+      /`replaceSystemPrompt` is no longer supported/,
+    );
   });
 
   it("rejects missing or malformed required fields, naming the field", () => {
-    expect(() => parse(`label: A\nparameters: []\nsystemPrompt: x`)).toThrow(/`name`/);
-    expect(() => parse(`name: a\nparameters: []\nsystemPrompt: x`)).toThrow(/`label`/);
-    expect(() => parse(`name: a\nlabel: A\nsystemPrompt: x`)).toThrow(/`parameters`/);
-    expect(() => parse(`name: "bad name!"\nlabel: A\nparameters: []\nsystemPrompt: x`)).toThrow(/identifier/);
-    expect(() => parse(`name: a\nlabel: A\nsystemPrompt: x\nparameters: [{description: d}]`)).toThrow(
+    expect(() => parse(`label: A\nparameters: []\nappendSystemPrompt: x`)).toThrow(/`name`/);
+    expect(() => parse(`name: a\nparameters: []\nappendSystemPrompt: x`)).toThrow(/`label`/);
+    expect(() => parse(`name: a\nlabel: A\nappendSystemPrompt: x`)).toThrow(/`parameters`/);
+    expect(() => parse(`name: "bad name!"\nlabel: A\nparameters: []\nappendSystemPrompt: x`)).toThrow(/identifier/);
+    expect(() => parse(`name: a\nlabel: A\nappendSystemPrompt: x\nparameters: [{description: d}]`)).toThrow(
       /parameters\[0\].name/,
     );
-    expect(() => parse(`name: a\nlabel: A\nparameters: []\nsystemPrompt: x\ntools: read`)).toThrow(
+    expect(() => parse(`name: a\nlabel: A\nparameters: []\nappendSystemPrompt: x\ntools: read`)).toThrow(
       /`tools` must be a list/,
     );
   });

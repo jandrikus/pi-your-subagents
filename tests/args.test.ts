@@ -44,16 +44,14 @@ describe("buildIsolatedArgs", () => {
   it("passes prompt files and the model", () => {
     const args = buildIsolatedArgs({
       config: makeConfig(),
-      replacePromptPath: "/tmp/system.md",
       appendPromptPath: "/tmp/append.md",
       model: "deepseek/deepseek-v4-flash-vision-exp",
     });
-    expect(flagValue(args, "--system-prompt")).toBe("/tmp/system.md");
     expect(flagValue(args, "--append-system-prompt")).toBe("/tmp/append.md");
     expect(flagValue(args, "--model")).toBe("deepseek/deepseek-v4-flash-vision-exp");
   });
 
-  it("omits --system-prompt when the agent only appends", () => {
+  it("never passes --system-prompt: that would discard pi's tool roster and guidelines", () => {
     const args = buildIsolatedArgs({ config: makeConfig(), appendPromptPath: "/tmp/append.md" });
     expect(args).not.toContain("--system-prompt");
   });

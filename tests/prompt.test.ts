@@ -7,6 +7,7 @@ import {
   agentPromptText,
   assembleTask,
   buildDefaultsGuideline,
+  applyChildSystemPrompt,
   buildDeviationsBlock,
   buildForkUserMessage,
   buildIsolatedAppendPrompt,
@@ -64,8 +65,11 @@ describe("fork prompts", () => {
     expect(block).toContain("‹/pi-subagent›");
   });
 
-  it("omits the block when the agent is unrestricted", () => {
-    expect(buildDeviationsBlock(makeConfig({ tools: [] }))).toBe("");
+  it("still frames the role when the agent is unrestricted, minus the allowlist", () => {
+    const block = buildDeviationsBlock(makeConfig({ tools: [] }));
+    expect(block).toContain('‹pi-subagent role="scout"›');
+    expect(block).toContain("You are running as a forked subagent.");
+    expect(block).not.toContain("allowed-tools:");
   });
 
   it("carries instructions, constraints, the reporting contract, and the task", () => {
@@ -83,18 +87,84 @@ describe("fork prompts", () => {
 });
 
 describe("buildIsolatedAppendPrompt", () => {
-  it("layers agent append, forwarded parent append, then the contract", () => {
+  it("layers agent append then the forwarded parent append", () => {
     const prompt = buildIsolatedAppendPrompt(makeConfig({ appendSystemPrompt: "Agent rules." }), "Parent rules.");
     expect(prompt.indexOf("Agent rules.")).toBeLessThan(prompt.indexOf("Parent rules."));
-    expect(prompt.indexOf("Parent rules.")).toBeLessThan(prompt.indexOf(REPORTING_CONTRACT));
+  });
+
+  it("leaves the reporting contract out: isolated children get it from the tool roster", () => {
+    const prompt = buildIsolatedAppendPrompt(makeConfig({ appendSystemPrompt: "Agent rules." }), "Parent rules.");
+    expect(prompt).not.toContain("## Reporting back");
+    expect(prompt).not.toContain("`submit`");
+  });
+
+  it("is empty when the agent appends nothing and forwards nothing", () => {
+    expect(buildIsolatedAppendPrompt(makeConfig({ appendSystemPrompt: "" }), "")).toBe("");
   });
 
   it("honours includeParentAppendSystemPrompt: false", () => {
     const prompt = buildIsolatedAppendPrompt(
-      makeConfig({ includeParentAppendSystemPrompt: false }),
+      makeConfig({ appendSystemPrompt: "Agent rules.", includeParentAppendSystemPrompt: false }),
       "Parent rules.",
     );
+    expect(prompt).toContain("Agent rules.");
     expect(prompt).not.toContain("Parent rules.");
-    expect(prompt).toContain("## Reporting back");
+  });
+});
+
+describe("applyChildSystemPrompt", () => {
+  const PI = [
+    "You are an expert coding assistant operating inside pi, a coding agent harness.",
+    "",
+    "Available tools:",
+    "- read: Read a file",
+    "",
+    "Guidelines:",
+    "- Be concise in your responses",
+    "",
+    "Pi documentation (read only when the user asks about pi itself):",
+    "- Main documentation: /pi/README.md",
+    "- Always read pi .md files completely",
+    "",
+    "<project_context>",
+    "",
+    "</project_context>",
+  ].join("\n") + "\nCurrent working directory: /repo";
+
+  it("replaces only the identity paragraph, keeping roster and guidelines", () => {
+    const out = applyChildSystemPrompt(PI, { identity: "You are Scout.", piDocs: true });
+    expect(out.startsWith("You are Scout.")).toBe(true);
+    expect(out).not.toContain("expert coding assistant");
+    expect(out).toContain("Available tools:");
+    expect(out).toContain("- read: Read a file");
+    expect(out).toContain("Guidelines:");
+    expect(out).toContain("Current working directory: /repo");
+  });
+
+  it("drops the pi documentation block by default", () => {
+    const out = applyChildSystemPrompt(PI, { identity: "You are Scout.", piDocs: false });
+    expect(out).not.toContain("Pi documentation");
+    expect(out).not.toContain("/pi/README.md");
+    expect(out).toContain("Guidelines:");
+    expect(out).toContain("<project_context>");
+    expect(out).toContain("Current working directory: /repo");
+  });
+
+  it("cuts the docs block when it runs straight into the cwd line", () => {
+    const tail = PI.slice(0, PI.indexOf("\n\n<project_context>")) + "\nCurrent working directory: /repo";
+    const out = applyChildSystemPrompt(tail, { identity: "", piDocs: false });
+    expect(out).not.toContain("Pi documentation");
+    expect(out.trimEnd().endsWith("Current working directory: /repo")).toBe(true);
+  });
+
+  it("keeps pi's identity when the agent sets none", () => {
+    const out = applyChildSystemPrompt(PI, { identity: "", piDocs: true });
+    expect(out).toBe(PI);
+  });
+
+  it("no-ops on the docs cut when pi has no such block", () => {
+    const plain = "You are pi.\n\nAvailable tools:\n- read: x";
+    expect(applyChildSystemPrompt(plain, { identity: "You are Scout.", piDocs: false }))
+      .toBe("You are Scout.\n\nAvailable tools:\n- read: x");
   });
 });

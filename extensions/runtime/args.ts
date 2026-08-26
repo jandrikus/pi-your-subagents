@@ -4,8 +4,9 @@
  * Both modes run `pi --mode rpc`: a persistent process that takes commands on
  * stdin. The task itself is NOT an argv message — it is sent as a `prompt`
  * command once the child is up, so task size is unbounded and no temp file is
- * needed for it. Only the system prompts go through files (pi resolves an
- * existing path passed to --system-prompt / --append-system-prompt).
+ * needed for it. The appended prompt goes through a file (pi resolves an
+ * existing path passed to --append-system-prompt); the agent's identity is
+ * applied inside the child instead, so pi's tool roster and guidelines survive.
  */
 
 import * as fs from "node:fs";
@@ -52,8 +53,6 @@ export function resolvePiBinary(): PiBinary {
 
 export interface IsolatedArgsInput {
   config: SubagentConfig;
-  /** File holding the prompt that replaces pi's core, if the agent sets one. */
-  replacePromptPath?: string;
   /** File holding the appended prompt (agent append + parent append + contract). */
   appendPromptPath?: string;
   model?: string;
@@ -81,7 +80,6 @@ export function buildIsolatedArgs(input: IsolatedArgsInput): string[] {
     args.push("--tools", [...config.tools, ...REPORTING_TOOL_NAMES].join(","));
   }
 
-  if (input.replacePromptPath) args.push("--system-prompt", input.replacePromptPath);
   if (input.appendPromptPath) args.push("--append-system-prompt", input.appendPromptPath);
   if (input.model) args.push("--model", input.model);
 

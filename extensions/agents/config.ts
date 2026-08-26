@@ -38,10 +38,15 @@ export interface SubagentConfig {
   /** Template with {param} placeholders, filled from the tool call arguments. */
   taskTemplate: string;
   parameters: SubagentParameter[];
-  /** Replaces pi's generated core prompt (`--system-prompt`). */
-  replaceSystemPrompt: string;
+  /**
+   * Replaces ONLY pi's opening identity paragraph, leaving the tool roster,
+   * guidelines and context it derives intact. Empty = keep pi's own identity.
+   */
+  identity: string;
   /** Layered on top of the core (`--append-system-prompt`). */
   appendSystemPrompt: string;
+  /** Keep pi's ~305-token documentation block. Off by default: most agents never touch pi itself. */
+  piDocs: boolean;
   /** Forward the parent agent's own append into the child. Default true. */
   includeParentAppendSystemPrompt: boolean;
   /** Default for the `fork` control argument. */
@@ -178,17 +183,19 @@ export function parseAgentConfig(
     fail("`name` must be a tool-safe identifier (letters, digits, - and _)");
   }
 
-  // `systemPrompt` is the legacy single field, kept as an alias for the append.
-  const replaceSystemPrompt = typeof cfg.replaceSystemPrompt === "string" ? cfg.replaceSystemPrompt : "";
-  const appendSystemPrompt =
-    typeof cfg.appendSystemPrompt === "string"
-      ? cfg.appendSystemPrompt
-      : typeof cfg.systemPrompt === "string"
-        ? cfg.systemPrompt
-        : "";
-  if (!replaceSystemPrompt.trim() && !appendSystemPrompt.trim()) {
-    fail("one of `replaceSystemPrompt` or `appendSystemPrompt` is required");
+  // Removed in favour of `identity`, which keeps pi's tool roster and guidelines
+  // instead of discarding the whole generated prompt. Loud rather than ignored:
+  // silently dropping it would strip an agent of its instructions.
+  if (cfg.replaceSystemPrompt !== undefined) {
+    fail("`replaceSystemPrompt` is no longer supported — rename it to `identity`, which replaces pi's identity paragraph while keeping its tool roster and guidelines");
   }
+
+  if (cfg.systemPrompt !== undefined) {
+    fail("`systemPrompt` is no longer supported — use `appendSystemPrompt`, or `identity` to replace pi's identity paragraph");
+  }
+
+  const identity = typeof cfg.identity === "string" ? cfg.identity : "";
+  const appendSystemPrompt = typeof cfg.appendSystemPrompt === "string" ? cfg.appendSystemPrompt : "";
 
   if (!Array.isArray(cfg.parameters)) fail("`parameters` must be a list");
   const parameters: SubagentParameter[] = cfg.parameters.map((entry, i) => {
@@ -213,8 +220,9 @@ export function parseAgentConfig(
     extensions: stringList(cfg.extensions, "extensions"),
     taskTemplate: typeof cfg.taskTemplate === "string" ? cfg.taskTemplate : "",
     parameters,
-    replaceSystemPrompt,
+    identity,
     appendSystemPrompt,
+    piDocs: cfg.piDocs === true,
     includeParentAppendSystemPrompt: cfg.includeParentAppendSystemPrompt !== false,
     fork: cfg.fork === true,
     background: cfg.background === true,

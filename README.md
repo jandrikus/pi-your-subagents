@@ -65,27 +65,42 @@ parameters:
   - name: param1
     description: "What param1 means"
     required: true
-# At least one of the two below is required (see System Prompt):
-replaceSystemPrompt: >
-  System prompt that replaces pi's generated core.
+# Both optional (see System Prompt):
+identity: >
+  Replaces pi's opening identity paragraph. Its tool roster and guidelines stay.
 # appendSystemPrompt: >
-#   ...or text appended on top of pi's core instead.
+#   ...text appended after pi's core.
+# piDocs: false      # keep pi's documentation block (~305 tokens); off by default
 ```
 
 ## System Prompt
 
-pi builds a child's system prompt in layers: its own generated **core** (persona
-+ tools list + guidelines) first, then any append, then project context files
-(`CLAUDE.md`/`AGENTS.md`) and the cwd. Two YAML fields decide where an agent's
-instructions sit in that stack — **at least one is required**:
+pi builds a child's system prompt in layers: an opening **identity** paragraph,
+the **tool roster** (one line per tool that has a snippet), **guidelines**, its
+own **documentation block**, then any append, then project context files
+(`CLAUDE.md`/`AGENTS.md`), skills and the cwd.
 
-| Field | pi flag | Effect |
-|-------|---------|--------|
-| `replaceSystemPrompt` | `--system-prompt` | **Replaces** pi's generated core. Use for specialized agents (recon, review, advice) whose own identity should fully define them — pi's generic "coding assistant" persona is noise for them. Tools still work: their schemas reach the model via the API, independent of this text. |
-| `appendSystemPrompt` | `--append-system-prompt` | **Appends** on top of pi's core. Use for general-purpose workers that benefit from pi's built-in tool guidance. |
+| Field | Effect |
+|-------|--------|
+| `identity` | Replaces **only** the opening identity paragraph. Everything pi derives — roster, guidelines, skills, context, cwd — stays. Empty (default) keeps pi's own "expert coding assistant" persona. |
+| `appendSystemPrompt` | Appended after pi's core. Use for instructions that supplement rather than redefine. |
+| `piDocs` | Keeps pi's documentation block (~305 tokens, three-quarters of the default prompt). **Off by default**: set it `true` only for an agent that works on pi itself. |
 
-You may set both. The legacy single field `systemPrompt` is still accepted as an
-alias for `appendSystemPrompt`.
+Both are optional; an agent may set neither and run as plain pi.
+
+`identity` is not applied with pi's `--system-prompt` flag. That flag makes pi
+return early from prompt construction, discarding the tool roster and the
+guidelines section entirely — which is why it was replaced. Instead the child
+extension rewrites the assembled prompt in `before_agent_start`
+(`applyChildSystemPrompt`), swapping the first paragraph and optionally cutting
+the docs block, so every derived section survives. Isolated children only:
+a forked child's prompt must stay byte-identical to the parent's for the
+provider's cache to hit.
+
+> **Removed:** `replaceSystemPrompt` (rename to `identity`) and the legacy
+> `systemPrompt` alias (rename to `appendSystemPrompt`). Agents still setting
+> either fail to load with a message naming the replacement, rather than
+> silently losing their instructions.
 
 ### Inheriting the parent's append
 
@@ -172,11 +187,25 @@ lacked, an ambiguous or impossible task. The parent:
   | `session.jsonl` | The subagent's reconstructed transcript |
   | `meta.json` | Run metadata (role, model, cwd, usage, exit code, timestamp) |
 
-Both tools are registered **without** a prompt snippet, so they never appear in
-the system-prompt tool roster — which keeps a forked child's system prompt
-byte-identical to the parent's. The parent registers the same hidden pair so the
-cached tool-definition block matches too. Children learn about them from prose:
-the leading user message (fork) or the appended system prompt (isolated).
+How a child learns about these two depends on what its run mode leaves open:
+
+| Registered by | Mode | Roster + guidelines? | Contract delivered via |
+|---|---|---|---|
+| `subagent-child.ts` | isolated | **yes** (`visible: true`) | pi's own "Available tools" and "Guidelines" sections |
+| `index.ts` | parent, forked child | no | the fork's leading user message (`REPORTING_CONTRACT`) |
+
+Forked children and the parent register them **without** a prompt snippet, so
+they stay out of the system-prompt roster. That is what keeps a forked child's
+prompt byte-identical to the parent's, and what stops the parent being told to
+"deliver your final result to the orchestrator" when it has no orchestrator.
+Both modes register identical names and schemas, so the cached tool-definition
+block matches across a fork either way.
+
+The snippet and rule text has a single definition (`SUBMIT_SNIPPET`,
+`SUBMIT_RULES`, `FEEDBACK_SNIPPET`, `FEEDBACK_RULES` in `agents/prompt.ts`) that
+is rendered into whichever channel applies, so the two can never drift apart.
+Making the isolated path possible is what `identity` bought: before it, an
+isolated child had no roster and no guidelines section at all.
 
 ## Installation
 
