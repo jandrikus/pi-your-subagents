@@ -8,26 +8,24 @@
  * panel rendering) is tested manually since it requires a real TUI.
  * See extensions/control-panel.ts for the UI implementation.
  *
- * Model: xiaomi-token-plan-ams/mimo-v2.5
+ * Model: deepseek/deepseek-v4-flash-vision-exp (session creation only — no LLM call is made)
  *
  * Run: vitest run tests/subagent-abort.test.ts
  */
 
 import { describe, expect, it } from "vitest";
 import {
-  AuthStorage,
   createAgentSession,
   DefaultResourceLoader,
   getAgentDir,
-  ModelRegistry,
+  ModelRuntime,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { getModel } from "@earendil-works/pi-ai";
 import * as path from "node:path";
-import { extractTextFromContent } from "../extensions/utils";
+import { extractTextFromContent } from "../extensions/util/text";
 
-const TEST_MODEL_PROVIDER = "xiaomi-token-plan-ams";
-const TEST_MODEL_ID = "mimo-v2.5";
+const TEST_MODEL_PROVIDER = "deepseek";
+const TEST_MODEL_ID = "deepseek-v4-flash-vision-exp";
 
 function findCustomMessages(messages: any[], customType: string): any[] {
   return messages.filter(
@@ -36,15 +34,16 @@ function findCustomMessages(messages: any[], customType: string): any[] {
 }
 
 async function setup() {
-  const model = getModel(TEST_MODEL_PROVIDER, TEST_MODEL_ID);
-  if (!model) throw new Error(`Model not found: ${TEST_MODEL_PROVIDER}/${TEST_MODEL_ID}`);
-
-  const authStorage = AuthStorage.create();
-  const modelRegistry = ModelRegistry.create(authStorage);
-
-  const available = await modelRegistry.getAvailable();
-  if (!available.some((m: any) => m.provider === TEST_MODEL_PROVIDER && m.id === TEST_MODEL_ID)) {
-    throw new Error(`No API key for ${TEST_MODEL_PROVIDER}`);
+  // Resolve through the model runtime, not the bundled pi-ai catalog: the test
+  // model may only exist in the user's local model store.
+  const modelRuntime = await ModelRuntime.create();
+  const available = await modelRuntime.getAvailable(TEST_MODEL_PROVIDER);
+  const model = available.find((m) => m.id === TEST_MODEL_ID);
+  if (!model) {
+    throw new Error(
+      `Model ${TEST_MODEL_PROVIDER}/${TEST_MODEL_ID} is not available. ` +
+        `Check it is in the model store and that a ${TEST_MODEL_PROVIDER} API key is configured.`,
+    );
   }
 
   const loader = new DefaultResourceLoader({
@@ -57,8 +56,7 @@ async function setup() {
   const { session } = await createAgentSession({
     model,
     thinkingLevel: "off",
-    authStorage,
-    modelRegistry,
+    modelRuntime,
     resourceLoader: loader,
     sessionManager: SessionManager.inMemory(),
     tools: ["read", "bash", "scout"],
@@ -108,8 +106,7 @@ describe("subagent control panel backend", () => {
       expect(msgs.length).toBeGreaterThan(0);
 
       const content = extractTextFromContent(msgs[0].content);
-      expect(content).toMatch(/scout.*failed/i);
-      expect(content).toMatch(/aborted/i);
+      expect(content).toMatch(/scout was stopped/i);
 
       session.dispose();
     },
@@ -155,8 +152,7 @@ describe("subagent control panel backend", () => {
       expect(msgs.length).toBeGreaterThan(0);
 
       const content = extractTextFromContent(msgs[0].content);
-      expect(content).toMatch(/scout.*failed/i);
-      expect(content).toMatch(/aborted/i);
+      expect(content).toMatch(/scout was stopped/i);
 
       session.dispose();
     },

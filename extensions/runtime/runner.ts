@@ -1,0 +1,448 @@
+/**
+ * The subagent runner: drives one child `pi --mode rpc` process from spawn to
+ * result.
+ *
+ * Lifecycle
+ *   1. spawn the child and hand it its instructions (flags) — never the task
+ *   2. handshake: `get_state` for the real model + context window, enable pi's
+ *      own transient-error retry (so this extension needs no retry loop)
+ *   3. `prompt` with the assembled task, then follow the event stream until the
+ *      run settles
+ *   4. if the agent stopped without calling `submit`, nudge it (budgeted)
+ *   5. `get_session_stats` for authoritative usage, then shut down gracefully
+ *
+ * Stopping is cooperative throughout: `abort` + closing stdin lets the child
+ * flush its session and exit 0; signals are only an escalation path.
+ */
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import type { SubagentConfig } from "../agents/config";
+import { SUBMIT_NUDGE, buildIsolatedAppendPrompt } from "../agents/prompt";
+import { throttle } from "../util/throttle";
+import { buildForkArgs, buildIsolatedArgs, resolvePiBinary, type PiBinary } from "./args";
+import { writeFeedbackRecords } from "./feedback-store";
+import { PiRpcClient, type RpcEvent } from "./rpc-client";
+import { applyEvent, applySessionStats, createRunState, type RunState, type SessionStats } from "./run-state";
+import { NULL_OBSERVER, type RunObserver, type SubagentResult } from "./types";
+
+const UPDATE_THROTTLE_MS = 150;
+const HANDSHAKE_TIMEOUT_MS = 20_000;
+const IDLE_CHECK_INTERVAL_MS = 15_000;
+/** How long after `agent_end` we wait for `agent_settled` before settling ourselves. */
+const SETTLE_GRACE_MS = 1_500;
+/** Errors caused by our own post-submit abort, which are not run failures. */
+const ABORT_NOISE = /abort/i;
+
+/** Path to the lean child extension providing submit/feedback to isolated children. */
+const CHILD_EXTENSION_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "subagent-child.ts");
+
+/** Set when the subagent forks the parent conversation instead of running isolated. */
+export interface ForkContext {
+  /** Session file (or serialized branch) to fork from. */
+  source: string;
+  /** True when the parent had no session file → the child stays ephemeral. */
+  ephemeral: boolean;
+  /** Allowed tool names; empty = unrestricted (no runtime guard). */
+  allowedTools: string[];
+  /** Leading user message: agent instructions + constraints + task. */
+  userMessage: string;
+}
+
+export interface RunRequest {
+  config: SubagentConfig;
+  /** Assembled task text. */
+  task: string;
+  /** Resolved model (`provider/id`), or undefined to let the child decide. */
+  model?: string;
+  /** Effective thinking level for this run; "" = inherit the parent's. */
+  thinking?: string;
+  /** The parent's own `--append-system-prompt`, forwarded to isolated children. */
+  parentAppend: string;
+  fork?: ForkContext;
+  cwd: string;
+  signal?: AbortSignal;
+  /** Built once the live state exists, e.g. to attach a TUI widget to it. */
+  createObserver?: (state: RunState) => RunObserver;
+  /** Override the `pi` entry point to spawn (tests inject a stand-in child). */
+  piBinary?: PiBinary;
+  startTime?: number;
+}
+
+export interface RunHandle {
+  /** Live state — safe to read from a renderer while the run is in flight. */
+  readonly state: RunState;
+  readonly result: Promise<SubagentResult>;
+  /** Cooperative stop; the run resolves with `aborted: true`. */
+  stop(reason?: string): void;
+}
+
+type SettleReason = "settled" | "submitted" | "aborted" | "timeout" | "idle" | "exited";
+
+/** Starts a subagent run. The handle exposes live state plus the eventual result. */
+export function startSubagentRun(request: RunRequest): RunHandle {
+  const { config } = request;
+  const state = createRunState();
+  const observer = request.createObserver?.(state) ?? NULL_OBSERVER;
+  const startTime = request.startTime ?? Date.now();
+
+  let stopReason: string | undefined;
+  let aborted = false;
+  let submitAbortSent = false;
+  let lastActivity = Date.now();
+
+  const notify = throttle(() => {
+    state.progress.durationMs = Date.now() - startTime;
+    observer.update();
+  }, UPDATE_THROTTLE_MS);
+
+  let client: PiRpcClient | undefined;
+  let settle: ((reason: SettleReason) => void) | undefined;
+  // A run can finish before anyone is waiting on it (a fast child, a slow
+  // await). Remember that, so the next wait resolves instead of hanging.
+  let missedSettle: SettleReason | undefined;
+  let settleGraceTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const clearGrace = () => {
+    if (settleGraceTimer) {
+      clearTimeout(settleGraceTimer);
+      settleGraceTimer = undefined;
+    }
+  };
+
+  const signalSettle = (reason: SettleReason) => {
+    if (settle) settle(reason);
+    else missedSettle = reason;
+  };
+
+  const abortRun = (reason: string) => {
+    if (aborted) return;
+    aborted = true;
+    stopReason = reason;
+    state.progress.lastMessage = reason;
+    void client?.shutdown({ abort: true });
+    signalSettle("aborted");
+  };
+
+  const onExternalAbort = () => abortRun("Stopped by the user.");
+  if (request.signal) {
+    if (request.signal.aborted) aborted = true;
+    else request.signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const handleEvent = (event: RpcEvent) => {
+    lastActivity = Date.now();
+    clearGrace();
+    applyEvent(state, event);
+
+    if (state.submitted) {
+      // The deliverable is in hand — stop the child's turn right away rather than
+      // pay for another LLM call it would only waste.
+      if (!submitAbortSent) {
+        submitAbortSent = true;
+        client?.notify({ type: "abort" });
+      }
+      signalSettle("submitted");
+    } else if (event.type === "agent_settled") {
+      signalSettle("settled");
+    } else if (event.type === "agent_end" && event.willRetry !== true) {
+      // pi <0.84 has no `agent_settled`; settle on a quiet stream after agent_end.
+      settleGraceTimer = setTimeout(() => signalSettle("settled"), SETTLE_GRACE_MS);
+    }
+
+    notify();
+  };
+
+  /** Resolves when the current prompt has run its course (or the run ended). */
+  const waitForSettle = (): Promise<SettleReason> =>
+    new Promise<SettleReason>((resolve) => {
+      let idleTimer: ReturnType<typeof setInterval> | undefined;
+      let hardTimer: ReturnType<typeof setTimeout> | undefined;
+      let done = false;
+
+      const finish = (reason: SettleReason) => {
+        if (done) return;
+        done = true;
+        settle = undefined;
+        if (idleTimer) clearInterval(idleTimer);
+        if (hardTimer) clearTimeout(hardTimer);
+        clearGrace();
+        resolve(reason);
+      };
+      settle = finish;
+
+      if (aborted) {
+        finish("aborted");
+        return;
+      }
+      if (missedSettle) {
+        const reason = missedSettle;
+        missedSettle = undefined;
+        finish(reason);
+        return;
+      }
+
+      lastActivity = Date.now();
+      idleTimer = setInterval(() => {
+        const idleMs = Date.now() - lastActivity;
+        if (idleMs <= config.idleTimeoutMs) return;
+        state.progress.error = `No activity for ${Math.round(idleMs / 1000)}s — the subagent appears stuck.`;
+        abortRun("Stopped: the subagent went silent.");
+        finish("idle");
+      }, IDLE_CHECK_INTERVAL_MS);
+      idleTimer.unref?.();
+
+      if (config.timeoutMs > 0) {
+        const remaining = Math.max(0, config.timeoutMs - (Date.now() - startTime));
+        hardTimer = setTimeout(() => {
+          state.progress.error = `Exceeded the ${Math.round(config.timeoutMs / 1000)}s time limit.`;
+          abortRun("Stopped: time limit reached.");
+          finish("timeout");
+        }, remaining);
+        hardTimer.unref?.();
+      }
+
+      // A dead child settles the wait too — otherwise a crash would hang here.
+      void client?.waitForExit().then(() => finish("exited"));
+    });
+
+  const result = (async (): Promise<SubagentResult> => {
+    let tempDir: string | undefined;
+    let childExit = 0;
+    let nudges = 0;
+
+    try {
+      // Already stopped before we spawned anything — don't pay for a child.
+      if (aborted) throw new AbortedError();
+
+      tempDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), `pi-subagent-${config.name}-`));
+
+      const piBinary = request.piBinary ?? resolvePiBinary();
+      const { args, env, message } = await prepareLaunch(request, tempDir);
+
+      client = new PiRpcClient({
+        command: piBinary.command,
+        args: [...piBinary.baseArgs, ...args],
+        cwd: request.cwd,
+        env,
+      });
+      client.on(handleEvent);
+      client.start();
+      state.progress.status = "running";
+      notify();
+
+      if (aborted) throw new AbortedError();
+
+      // ── Handshake ──────────────────────────────────────────────
+      const childState = await client.tryRequest<{
+        model?: { id?: string; provider?: string; contextWindow?: number } | null;
+      }>({ type: "get_state" }, HANDSHAKE_TIMEOUT_MS);
+
+      if (childState?.model) {
+        const { provider, id, contextWindow } = childState.model;
+        if (!state.model && id) state.model = provider ? `${provider}/${id}` : id;
+        if (contextWindow) state.usage.contextWindow = contextWindow;
+      } else if (!client.running) {
+        // The child died before it could answer — surface why, not a timeout.
+        childExit = await client.waitForExit();
+        throw new Error(firstErrorLine(client.stderr) || `pi child exited with code ${childExit}`);
+      }
+
+      // pi retries transient provider errors (429/5xx/overloaded) itself; the
+      // retry shows up as auto_retry_* events instead of a respawn from here.
+      await client.tryRequest({ type: "set_auto_retry", enabled: true }, HANDSHAKE_TIMEOUT_MS);
+
+      // ── Run ────────────────────────────────────────────────────
+      await sendPrompt(client, message);
+      let reason = await waitForSettle();
+
+      // ── Nudge: a run without `submit` has no authoritative result ──
+      while (
+        reason === "settled" &&
+        !state.submitted &&
+        !aborted &&
+        nudges < config.submitNudges &&
+        client.running
+      ) {
+        nudges++;
+        missedSettle = undefined;
+        state.progress.lastMessage = "Asking the subagent to submit its result…";
+        notify();
+        await sendPrompt(client, SUBMIT_NUDGE);
+        reason = await waitForSettle();
+      }
+
+      // ── Authoritative usage, then a clean stop ─────────────────
+      if (client.running && !aborted) {
+        const stats = await client.tryRequest<SessionStats>({ type: "get_session_stats" }, HANDSHAKE_TIMEOUT_MS);
+        applySessionStats(state, stats);
+      }
+      childExit = await client.shutdown({ abort: true });
+    } catch (err) {
+      if (!(err instanceof AbortedError)) {
+        const messageText = err instanceof Error ? err.message : String(err);
+        state.errorMessage ??= messageText;
+        state.progress.error ??= messageText;
+      }
+      if (client) childExit = await client.shutdown({ abort: true });
+    } finally {
+      notify.cancel();
+      if (request.signal) request.signal.removeEventListener("abort", onExternalAbort);
+      if (tempDir) {
+        try {
+          fs.rmSync(tempDir, { recursive: true, force: true });
+        } catch {
+          /* best effort */
+        }
+      }
+    }
+
+    // ── Assemble the result ──────────────────────────────────────
+    const { progress } = state;
+    progress.durationMs = Date.now() - startTime;
+
+    if (state.submitted) {
+      // We stop the child mid-turn on purpose once it submits, so the abort it
+      // reports back is expected bookkeeping, not a failed run.
+      if (state.errorMessage && ABORT_NOISE.test(state.errorMessage)) state.errorMessage = undefined;
+      if (progress.error && ABORT_NOISE.test(progress.error)) progress.error = undefined;
+      if (state.stopReason === "aborted") state.stopReason = undefined;
+    }
+
+    const failed = aborted || (!state.submitted && (!!state.errorMessage || childExit !== 0));
+    progress.status = failed ? "failed" : "completed";
+    if (aborted && stopReason) progress.lastMessage = stopReason;
+
+    const stderr = [cleanStderr(client?.stderr ?? ""), ...state.diagnostics].filter(Boolean).join("\n").trim();
+
+    const result: SubagentResult = {
+      task: request.task,
+      exitCode: failed ? childExit || 1 : 0,
+      messages: state.messages,
+      stderr,
+      usage: state.usage,
+      model: state.model,
+      stopReason: state.stopReason,
+      errorMessage: state.errorMessage,
+      progress,
+      submittedText: state.submittedText,
+      feedbacks: state.feedbacks,
+      nudges,
+      aborted,
+    };
+
+    if (state.feedbacks.length > 0) {
+      result.feedbackDir = writeFeedbackRecords({
+        role: config.name,
+        model: state.model,
+        task: request.task,
+        cwd: request.cwd,
+        exitCode: result.exitCode,
+        usage: state.usage,
+        messages: state.messages,
+        feedbacks: state.feedbacks,
+        durationMs: progress.durationMs,
+      });
+    }
+
+    observer.update();
+    observer.dispose();
+    return result;
+  })();
+
+  return {
+    state,
+    result,
+    stop(reason?: string) {
+      abortRun(reason ?? "Stopped by the user.");
+    },
+  };
+}
+
+// ── Launch preparation ─────────────────────────────────────────────────
+
+class AbortedError extends Error {}
+
+interface Launch {
+  args: string[];
+  env: NodeJS.ProcessEnv;
+  /** The message sent as the child's first `prompt` command. */
+  message: string;
+}
+
+async function prepareLaunch(request: RunRequest, tempDir: string): Promise<Launch> {
+  const { config, fork } = request;
+
+  if (fork) {
+    return {
+      args: buildForkArgs({
+        source: fork.source,
+        ephemeral: fork.ephemeral,
+        model: request.model,
+        thinking: request.thinking,
+      }),
+      env: {
+        ...process.env,
+        PI_SUBAGENT_ROLE: config.name,
+        // Presence of this variable arms the child's in-process tool guard.
+        // Omitted when unrestricted, so the child keeps its full toolset.
+        ...(fork.allowedTools.length > 0
+          ? { PI_SUBAGENT_ALLOWED_TOOLS: fork.allowedTools.join(",") }
+          : {}),
+      },
+      message: fork.userMessage,
+    };
+  }
+
+  const write = async (name: string, content: string): Promise<string> => {
+    const file = path.join(tempDir, name);
+    await fs.promises.writeFile(file, content, { encoding: "utf-8", mode: 0o600 });
+    return file;
+  };
+
+  const replacePromptPath = config.replaceSystemPrompt.trim()
+    ? await write("system.md", config.replaceSystemPrompt)
+    : undefined;
+  const appendPromptPath = await write("append.md", buildIsolatedAppendPrompt(config, request.parentAppend));
+
+  return {
+    args: buildIsolatedArgs({
+      config,
+      replacePromptPath,
+      appendPromptPath,
+      model: request.model,
+      thinking: request.thinking,
+      childExtensionPath: CHILD_EXTENSION_PATH,
+    }),
+    env: process.env,
+    message: `Task: ${request.task}`,
+  };
+}
+
+/**
+ * Sends a prompt and waits for the child to accept it, so a rejected prompt
+ * surfaces as an error instead of silence. If the child is still streaming (it
+ * rejects a bare prompt then), the message is queued as a follow-up instead.
+ */
+async function sendPrompt(client: PiRpcClient, message: string): Promise<void> {
+  try {
+    await client.request({ type: "prompt", message }, HANDSHAKE_TIMEOUT_MS);
+  } catch {
+    client.notify({ type: "prompt", message, streamingBehavior: "followUp" });
+  }
+}
+
+function cleanStderr(stderr: string): string {
+  return stderr
+    .split("\n")
+    .filter((line) => !line.includes("[dashboard]"))
+    .join("\n")
+    .trim();
+}
+
+function firstErrorLine(stderr: string): string {
+  return cleanStderr(stderr).split("\n").filter(Boolean).slice(-1)[0] ?? "";
+}

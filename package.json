@@ -3,9 +3,17 @@
   "version": "0.1.0",
   "type": "module",
   "license": "Apache-2.0",
-  "keywords": ["pi-package", "pi-extension", "subagents", "scout", "research"],
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "subagents",
+    "scout",
+    "research"
+  ],
   "description": "A pi extension providing configurable, user-extensible subagents (scout, researcher, and more)",
-  "files": ["extensions"],
+  "files": [
+    "extensions"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/jandrikus/pi-your-subagents.git"
@@ -24,6 +32,9 @@
     "typebox": "*"
   },
   "devDependencies": {
+    "@earendil-works/pi-ai": "0.84.3",
+    "@earendil-works/pi-coding-agent": "0.84.3",
+    "@earendil-works/pi-tui": "0.84.3",
     "@types/bun": "latest",
     "typescript": "latest",
     "vitest": "latest"

@@ -9,27 +9,25 @@
  * 3. Waits for the full run (including background subagent + followUp injection) to complete
  * 4. Asserts that a custom_message with customType "subagent-result" appears in the parent messages
  *
- * Model: deepseek/deepseek-v4-flash
+ * Model: deepseek/deepseek-v4-flash-vision-exp
  *
  * Run: vitest run tests/subagent-integration.test.ts
  */
 
 import { describe, expect, it } from "vitest";
 import {
-  AuthStorage,
   createAgentSession,
   DefaultResourceLoader,
   getAgentDir,
-  ModelRegistry,
+  ModelRuntime,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
-import { getModel } from "@earendil-works/pi-ai";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { extractTextFromContent } from "../extensions/utils";
+import { extractTextFromContent } from "../extensions/util/text";
 
 const TEST_MODEL_PROVIDER = "deepseek";
-const TEST_MODEL_ID = "deepseek-v4-flash";
+const TEST_MODEL_ID = "deepseek-v4-flash-vision-exp";
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -49,25 +47,15 @@ describe("subagent result injection into parent messages", () => {
       const extensionPath = path.resolve(__dirname, "..", "extensions", "index.ts");
 
       // ── Model & Auth ───────────────────────────────────────────
-      const model = getModel(TEST_MODEL_PROVIDER, TEST_MODEL_ID);
+      // Resolve through the model runtime, not the bundled pi-ai catalog: the
+      // test model may only exist in the user's local model store.
+      const modelRuntime = await ModelRuntime.create();
+      const available = await modelRuntime.getAvailable(TEST_MODEL_PROVIDER);
+      const model = available.find((m) => m.id === TEST_MODEL_ID);
       if (!model) {
         throw new Error(
-          `Test model not found: ${TEST_MODEL_PROVIDER}/${TEST_MODEL_ID}. ` +
-            `Ensure it is defined in models.json.`,
-        );
-      }
-
-      const authStorage = AuthStorage.create();
-      const modelRegistry = ModelRegistry.create(authStorage);
-
-      const available = await modelRegistry.getAvailable();
-      const testModelAvailable = available.some(
-        (m: any) => m.provider === TEST_MODEL_PROVIDER && m.id === TEST_MODEL_ID,
-      );
-      if (!testModelAvailable) {
-        throw new Error(
-          `No API key configured for ${TEST_MODEL_PROVIDER}. ` +
-            `Set the appropriate env var or add a key to auth.json.`,
+          `Model ${TEST_MODEL_PROVIDER}/${TEST_MODEL_ID} is not available. ` +
+            `Check it is in the model store and that a ${TEST_MODEL_PROVIDER} API key is configured.`,
         );
       }
 
@@ -86,8 +74,7 @@ describe("subagent result injection into parent messages", () => {
       const { session } = await createAgentSession({
         model,
         thinkingLevel: "off",
-        authStorage,
-        modelRegistry,
+        modelRuntime,
         resourceLoader: loader,
         sessionManager: SessionManager.create(process.cwd(), sessionDir),
         // Include built-in tools the LLM needs, plus the scout subagent
