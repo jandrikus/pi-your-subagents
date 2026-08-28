@@ -30,19 +30,70 @@ import {
   loadAgentCatalog,
   loadExtensionSettings,
 } from "./agents/config";
-import { ORCHESTRATION_BLOCK, REPORTING_TOOL_NAMES } from "./agents/prompt";
+import { ORCHESTRATION_BLOCK, REPORTING_TOOL_NAMES, buildQuestionMessage } from "./agents/prompt";
+import { AskInbox } from "./ask-inbox";
+import { AskQueue } from "./ask-queue";
 import { RunRegistry } from "./registry";
+import { createTurnBoundary } from "./turn-boundary";
 import { registerAgentTool } from "./tools/agent-tool";
+import { registerAnswerTool } from "./tools/answer-tool";
 import { registerReportingTools } from "./tools/reporting-tools";
-import { createControlPanel } from "./ui/control-panel";
+import { createControlPanel, OPEN_ASK } from "./ui/control-panel";
 import {
+  ASK_ENTRY_TYPE,
   BACKGROUND_MESSAGE_TYPE,
+  QUESTION_MESSAGE_TYPE,
+  renderAskRecord,
   renderBackgroundMessage,
+  renderQuestionMessage,
   type SubagentDetails,
 } from "./ui/renderers";
 
 export default function (pi: ExtensionAPI) {
   const registry = new RunRegistry();
+  // Questions subagents have put to the user. One overlay at a time, so they
+  // queue; the badge below is how the user learns one is waiting.
+  const askQueue = new AskQueue({
+    onChange: () => updateAskStatus(),
+    isIdle: () => !turn.inFlight,
+    // A subagent's ask reaches us over a side channel and its child keeps no
+    // session, so this is the only place it can be written down.
+    onAnswered: (record) => pi.appendEntry(ASK_ENTRY_TYPE, record),
+  });
+
+  // Questions routed to the orchestrator itself. It answers from the context it
+  // has and the subagent does not, and escalates the ones that are really the
+  // user's — at which point they join the queue above.
+  const askInbox = new AskInbox({
+    escalateTo: (entry) => askQueue.enqueue(entry),
+    onAnswered: (record) => pi.appendEntry(ASK_ENTRY_TYPE, record),
+    onChange: () => updateAskStatus(),
+    turnInFlight: () => turn.inFlight,
+    notify: (pending) => {
+      pi.sendMessage(
+        {
+          customType: QUESTION_MESSAGE_TYPE,
+          content: buildQuestionMessage({
+            handle: pending.handle,
+            label: pending.label,
+            context: pending.payload.context,
+            questions: pending.payload.questions,
+          }),
+          display: true,
+          details: { handle: pending.handle, agent: pending.agent, label: pending.label },
+        },
+        // followUp, not steer: a question that arrives mid-turn waits for the
+        // tool calls in flight, which is also what lets a foreground run hand
+        // the turn back before its own question is delivered.
+        { deliverAs: "followUp", triggerTurn: true },
+      );
+    },
+  });
+  // The orchestrator's own turns. A question gets exactly one of them before it
+  // escalates, so counting them correctly is what makes routing work at all.
+  const turn = createTurnBoundary(() => askInbox.escalateStale());
+  /** The session's own UI, for questions from runs with no turn left to render into. */
+  let sessionCtx: { ui?: { setStatus?: (key: string, text: string | undefined) => void } } | undefined;
   let configs: SubagentConfig[] = [];
   let configErrors: ConfigError[] = [];
   let settings = { ...DEFAULT_SETTINGS };
@@ -89,6 +140,20 @@ export default function (pi: ExtensionAPI) {
     });
   }
 
+  // ── Subagent question rendering ──
+  pi.registerMessageRenderer(QUESTION_MESSAGE_TYPE, (message, options, theme) =>
+    renderQuestionMessage(
+      typeof message.content === "string" ? message.content : "",
+      message.details as { handle?: string; label?: string } | undefined,
+      options.expanded,
+      theme,
+    ),
+  );
+
+  pi.registerEntryRenderer(ASK_ENTRY_TYPE, (entry, options, theme) =>
+    renderAskRecord(entry.data as never, options.expanded, theme),
+  );
+
   // ── Background result rendering ──
   pi.registerMessageRenderer(BACKGROUND_MESSAGE_TYPE, (message, options, theme) =>
     renderBackgroundMessage(
@@ -105,7 +170,7 @@ export default function (pi: ExtensionAPI) {
   // reload replaces the definition instead of duplicating it.
   function registerAll(): void {
     for (const config of configs) {
-      registerAgentTool(pi, config, { registry, getParentAppend: () => parentAppend });
+      registerAgentTool(pi, config, { registry, askQueue, askInbox, getParentAppend: () => parentAppend });
     }
 
     // Registered AFTER the agent tools, in the parent and in forked children
@@ -113,6 +178,10 @@ export default function (pi: ExtensionAPI) {
     // and registering them on both sides keeps the cached tool-definition block
     // identical — which is what preserves the prompt cache across a fork.
     registerReportingTools(pi);
+    // Registered on both sides of a fork, and snippet-free, for the same reason
+    // as the reporting tools: an identical tool-definition block is what keeps
+    // a forked child's cached prefix valid.
+    registerAnswerTool(pi, () => (isGuardedChild ? undefined : askInbox));
   }
 
   function loadConfigs(): void {
@@ -127,15 +196,34 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
+  /** A waiting question must be visible even when its subagent's widget is not. */
+  function updateAskStatus(): void {
+    const setStatus = sessionCtx?.ui?.setStatus;
+    if (!setStatus) return;
+    const waiting = askQueue.size + askInbox.size;
+    try {
+      setStatus("subagent-asks", waiting > 0 ? `? ${waiting} question${waiting === 1 ? "" : "s"}` : undefined);
+    } catch {
+      /* no TUI attached */
+    }
+  }
+
   function registerControlPanel(): void {
     pi.registerShortcut(`ctrl+shift+${settings.keybinding}` as never, {
       description: "Subagent control panel",
       handler: async (ctx) => {
-        await ctx.ui.custom(
+        const action = await ctx.ui.custom(
           (_tui, theme, _keybindings, done: (result: string) => void) =>
-            createControlPanel(configs, registry, { theme, done, errors: configErrors }),
+            createControlPanel(configs, registry, {
+              theme,
+              done,
+              errors: configErrors,
+              getAsks: () => askQueue.pending(),
+            }),
           { overlay: true },
         );
+        // The panel has to be gone before the question can take the screen.
+        if (action === OPEN_ASK) void askQueue.drain();
       },
     });
   }
@@ -143,11 +231,32 @@ export default function (pi: ExtensionAPI) {
   // ── Session start: refresh from disk (the cwd may have changed) ──
   // Agent files that failed to parse are kept in `configErrors` and shown in the
   // control panel, so a typo surfaces instead of an agent silently vanishing.
-  pi.on("session_start", async () => {
+  pi.on("session_start", async (_event, ctx) => {
     ensureConfigDir();
     loadConfigs();
     registerAll();
+    sessionCtx = ctx as never;
+    askQueue.setSessionContext(ctx);
+    updateAskStatus();
   });
+
+  // A background subagent's question must not cut across a turn in flight, so
+  // it opens either the moment it arrives (the common case: the parent finished
+  // its turn long before the subagent got round to asking) or here, when the
+  // turn it interrupted ends. A foreground question never waits at all: it
+  // opens while its own tool call is still blocked.
+  // Ending a turn hands anything the orchestrator did not answer to the user
+  // (see createTurnBoundary), and is also when a parked question can take the
+  // screen without cutting across the orchestrator's own work.
+  const drainAsks = () => {
+    turn.ended();
+    void askQueue.drain();
+  };
+  pi.on("agent_start", () => {
+    turn.started();
+  });
+  pi.on("agent_settled", drainAsks);
+  pi.on("agent_end", drainAsks);
 
   // Never leave orphaned children behind: a detached run outliving its session
   // has nothing left to report to, so stop it with the session.

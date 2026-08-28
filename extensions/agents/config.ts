@@ -61,6 +61,13 @@ export interface SubagentConfig {
   timeoutMs: number;
   /** How often the child may be asked to call `submit` before giving up. */
   submitNudges: number;
+  /**
+   * Who this agent's questions reach first. `orchestrator` (default) gives the
+   * parent a chance to answer from context it has and the child does not, and
+   * it escalates to the user when the decision is genuinely theirs. `user`
+   * skips the parent entirely.
+   */
+  askRoute: AskRoute;
   /** Absolute path of the file this agent was loaded from. */
   sourcePath: string;
 }
@@ -78,6 +85,18 @@ export interface AgentCatalog {
 // ── Defaults ───────────────────────────────────────────────────────────
 
 export const DEFAULT_IDLE_TIMEOUT_MS = 600_000; // 10 min of silence = stuck
+/**
+ * The tool that lets a subagent put a question to the user. It is backed by an
+ * extension rather than built into pi, so listing it in `tools` also has to
+ * load that extension into the child — see `parseAgentConfig`.
+ */
+export const ASK_TOOL_NAME = "ask";
+export const DEFAULT_ASK_EXTENSION = "npm:pi-ask-questions";
+
+/** Where a subagent's question goes first. */
+export const ASK_ROUTES = ["orchestrator", "user"] as const;
+export type AskRoute = (typeof ASK_ROUTES)[number];
+export const DEFAULT_ASK_ROUTE: AskRoute = "orchestrator";
 export const DEFAULT_SUBMIT_NUDGES = 1;
 
 // ── Thinking level ─────────────────────────────────────────────────────
@@ -101,12 +120,21 @@ export interface ExtensionSettings {
   submitNudges: number;
   /** Default idle timeout for agents that don't set one. */
   idleTimeoutMs: number;
+  /**
+   * Extension loaded into a child that lists the `ask` tool. Override it to
+   * point at a local checkout while developing pi-ask-questions.
+   */
+  askExtension: string;
+  /** Default `askRoute` for agents that do not set one. */
+  askRoute: AskRoute;
 }
 
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   keybinding: 1,
   submitNudges: DEFAULT_SUBMIT_NUDGES,
   idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
+  askExtension: DEFAULT_ASK_EXTENSION,
+  askRoute: DEFAULT_ASK_ROUTE,
 };
 
 /** Extension config directory: ~/.pi/config/pi-your-subagents/ */
@@ -125,6 +153,8 @@ export function loadExtensionSettings(configDir?: string): ExtensionSettings {
       keybinding: numberOr(parsed.keybinding, DEFAULT_SETTINGS.keybinding),
       submitNudges: Math.max(0, numberOr(parsed.submitNudges, DEFAULT_SETTINGS.submitNudges)),
       idleTimeoutMs: Math.max(10_000, numberOr(parsed.idleTimeoutMs, DEFAULT_SETTINGS.idleTimeoutMs)),
+      askExtension: stringOr(parsed.askExtension, DEFAULT_SETTINGS.askExtension),
+      askRoute: normalizeAskRoute(parsed.askRoute) ?? DEFAULT_SETTINGS.askRoute,
     };
   } catch {
     return { ...DEFAULT_SETTINGS };
@@ -155,6 +185,17 @@ function numberOr(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
+/** Returns the route if it is a known one, else undefined (= use the default). */
+export function normalizeAskRoute(value: unknown): AskRoute | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim() as AskRoute;
+  return (ASK_ROUTES as readonly string[]).includes(trimmed) ? trimmed : undefined;
+}
+
+function stringOr(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim() ? value.trim() : fallback;
+}
+
 function stringList(value: unknown, field: string): string[] {
   if (value === undefined) return [];
   if (!Array.isArray(value)) fail(`\`${field}\` must be a list`);
@@ -171,7 +212,8 @@ function stringList(value: unknown, field: string): string[] {
 export function parseAgentConfig(
   raw: string,
   sourcePath: string,
-  defaults: Pick<ExtensionSettings, "submitNudges" | "idleTimeoutMs">,
+  defaults: Pick<ExtensionSettings, "submitNudges" | "idleTimeoutMs"> &
+    Partial<Pick<ExtensionSettings, "askExtension" | "askRoute">>,
 ): SubagentConfig {
   const parsed: unknown = parseYaml(raw);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) fail("not a YAML mapping");
@@ -209,27 +251,49 @@ export function parseAgentConfig(
     };
   });
 
+  const tools = stringList(cfg.tools, "tools");
+  const extensions = stringList(cfg.extensions, "extensions");
+  const fork = cfg.fork === true;
+
+  if (cfg.askRoute !== undefined && normalizeAskRoute(cfg.askRoute) === undefined) {
+    fail(`\`askRoute\` must be one of: ${ASK_ROUTES.join(", ")}`);
+  }
+
+  if (tools.includes(ASK_TOOL_NAME)) {
+    // A forked child must reproduce the parent's system prompt byte for byte or
+    // the provider's cache misses. Registering `ask` adds its snippet and
+    // guidelines to that prompt, so the two cannot be combined — and the cost of
+    // getting it wrong is invisible, which is why this fails loudly.
+    if (fork) {
+      fail("`ask` cannot be combined with `fork: true` — a forked child must keep the parent's exact system prompt, and registering `ask` changes it. Drop one of the two.");
+    }
+    if (!extensions.some((entry) => entry.includes("pi-ask-questions"))) {
+      extensions.push(defaults.askExtension ?? DEFAULT_ASK_EXTENSION);
+    }
+  }
+
   return {
     name: cfg.name,
     label: cfg.label,
     promptSnippet: typeof cfg.promptSnippet === "string" ? cfg.promptSnippet : "",
     promptGuidelines: stringList(cfg.promptGuidelines, "promptGuidelines"),
-    tools: stringList(cfg.tools, "tools"),
+    tools,
     model: typeof cfg.model === "string" ? cfg.model : "",
     enabled: cfg.enabled !== false,
-    extensions: stringList(cfg.extensions, "extensions"),
+    extensions,
     taskTemplate: typeof cfg.taskTemplate === "string" ? cfg.taskTemplate : "",
     parameters,
     identity,
     appendSystemPrompt,
     piDocs: cfg.piDocs === true,
     includeParentAppendSystemPrompt: cfg.includeParentAppendSystemPrompt !== false,
-    fork: cfg.fork === true,
+    fork,
     background: cfg.background === true,
     thinking: normalizeThinkingLevel(cfg.thinking),
     idleTimeoutMs: Math.max(10_000, numberOr(cfg.idleTimeoutMs, defaults.idleTimeoutMs)),
     timeoutMs: Math.max(0, numberOr(cfg.timeoutMs, 0)),
     submitNudges: Math.max(0, numberOr(cfg.submitNudges, defaults.submitNudges)),
+    askRoute: normalizeAskRoute(cfg.askRoute) ?? defaults.askRoute ?? DEFAULT_ASK_ROUTE,
     sourcePath,
   };
 }
@@ -238,7 +302,8 @@ export function parseAgentConfig(
 
 function loadDir(
   dir: string,
-  defaults: Pick<ExtensionSettings, "submitNudges" | "idleTimeoutMs">,
+  defaults: Pick<ExtensionSettings, "submitNudges" | "idleTimeoutMs"> &
+    Partial<Pick<ExtensionSettings, "askExtension" | "askRoute">>,
   errors: ConfigError[],
 ): Map<string, SubagentConfig> {
   const map = new Map<string, SubagentConfig>();

@@ -20,18 +20,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import type { SubagentConfig } from "../agents/config";
+import { ASK_TOOL_NAME, type SubagentConfig } from "../agents/config";
 import { SUBMIT_NUDGE, buildIsolatedAppendPrompt } from "../agents/prompt";
+import { ASK_TUNNEL_ENV } from "./ask-protocol";
 import { throttle } from "../util/throttle";
 import { buildForkArgs, buildIsolatedArgs, resolvePiBinary, type PiBinary } from "./args";
 import { writeFeedbackRecords } from "./feedback-store";
-import { PiRpcClient, type RpcEvent } from "./rpc-client";
+import { PiRpcClient, type DialogRequest, type DialogResponse, type RpcEvent } from "./rpc-client";
 import { applyEvent, applySessionStats, createRunState, type RunState, type SessionStats } from "./run-state";
 import { NULL_OBSERVER, type RunObserver, type SubagentResult } from "./types";
 
 const UPDATE_THROTTLE_MS = 150;
 const HANDSHAKE_TIMEOUT_MS = 20_000;
 const IDLE_CHECK_INTERVAL_MS = 15_000;
+/** How often the wall-clock limit re-checks while a question is open. */
+const DIALOG_RECHECK_MS = 5_000;
 /** How long after `agent_end` we wait for `agent_settled` before settling ourselves. */
 const SETTLE_GRACE_MS = 1_500;
 /** Errors caused by our own post-submit abort, which are not run failures. */
@@ -67,8 +70,15 @@ export interface RunRequest {
   signal?: AbortSignal;
   /** Built once the live state exists, e.g. to attach a TUI widget to it. */
   createObserver?: (state: RunState) => RunObserver;
+  /**
+   * Answers a blocking question the child puts to the orchestrator. Omit it and
+   * the child is told nobody is there, which is what a headless run wants.
+   */
+  onDialog?: (request: DialogRequest) => Promise<DialogResponse>;
   /** Override the `pi` entry point to spawn (tests inject a stand-in child). */
   piBinary?: PiBinary;
+  /** Where the child writes its session; omit to run it ephemerally. */
+  sessionDir?: string;
   startTime?: number;
 }
 
@@ -82,6 +92,41 @@ export interface RunHandle {
 
 type SettleReason = "settled" | "submitted" | "aborted" | "timeout" | "idle" | "exited";
 
+/**
+ * Whether the idle watchdog should call the run stuck.
+ *
+ * A child blocked on a question the user has not answered is silent on purpose,
+ * so an outstanding question freezes the clock entirely: reading a question for
+ * longer than the idle timeout must not kill the run it belongs to.
+ */
+export function shouldIdleOut(opts: {
+  idleMs: number;
+  idleTimeoutMs: number;
+  pendingDialogs: number;
+}): boolean {
+  if (opts.pendingDialogs > 0) return false;
+  return opts.idleMs > opts.idleTimeoutMs;
+}
+
+/**
+ * How long the wall-clock watchdog should wait before looking again, or 0 when
+ * the limit has been reached.
+ *
+ * The limit bounds how long the AGENT may work, so time the human spent
+ * answering its questions is subtracted, and while a question is still open the
+ * watchdog only re-checks — it never fires.
+ */
+export function remainingWallClock(opts: {
+  timeoutMs: number;
+  elapsedMs: number;
+  dialogWaitMs: number;
+  pendingDialogs: number;
+  recheckMs: number;
+}): number {
+  if (opts.pendingDialogs > 0) return opts.recheckMs;
+  return Math.max(0, opts.timeoutMs - (opts.elapsedMs - opts.dialogWaitMs));
+}
+
 /** Starts a subagent run. The handle exposes live state plus the eventual result. */
 export function startSubagentRun(request: RunRequest): RunHandle {
   const { config } = request;
@@ -93,6 +138,8 @@ export function startSubagentRun(request: RunRequest): RunHandle {
   let aborted = false;
   let submitAbortSent = false;
   let lastActivity = Date.now();
+  /** Total time spent waiting on the human, excluded from the wall-clock limit. */
+  let dialogWaitMs = 0;
 
   const notify = throttle(() => {
     state.progress.durationMs = Date.now() - startTime;
@@ -125,6 +172,29 @@ export function startSubagentRun(request: RunRequest): RunHandle {
     state.progress.lastMessage = reason;
     void client?.shutdown({ abort: true });
     signalSettle("aborted");
+  };
+
+  /**
+   * A child blocked on a question is silent by design. Count those questions so
+   * the watchdogs can tell "waiting on a human" from "wedged", and so the
+   * widget can say which it is.
+   */
+  const handleDialog = async (dialog: DialogRequest): Promise<DialogResponse> => {
+    const handler = request.onDialog;
+    if (!handler) return { cancelled: true };
+    state.progress.pendingDialogs++;
+    const askedAt = Date.now();
+    notify();
+    try {
+      return await handler(dialog);
+    } finally {
+      dialogWaitMs += Date.now() - askedAt;
+      state.progress.pendingDialogs = Math.max(0, state.progress.pendingDialogs - 1);
+      // The child resumes on the answer, so the silence starts counting now,
+      // not from whenever the question was asked.
+      lastActivity = Date.now();
+      notify();
+    }
   };
 
   const onExternalAbort = () => abortRun("Stopped by the user.");
@@ -188,7 +258,8 @@ export function startSubagentRun(request: RunRequest): RunHandle {
       lastActivity = Date.now();
       idleTimer = setInterval(() => {
         const idleMs = Date.now() - lastActivity;
-        if (idleMs <= config.idleTimeoutMs) return;
+        const pendingDialogs = state.progress.pendingDialogs;
+        if (!shouldIdleOut({ idleMs, idleTimeoutMs: config.idleTimeoutMs, pendingDialogs })) return;
         state.progress.error = `No activity for ${Math.round(idleMs / 1000)}s — the subagent appears stuck.`;
         abortRun("Stopped: the subagent went silent.");
         finish("idle");
@@ -196,13 +267,24 @@ export function startSubagentRun(request: RunRequest): RunHandle {
       idleTimer.unref?.();
 
       if (config.timeoutMs > 0) {
-        const remaining = Math.max(0, config.timeoutMs - (Date.now() - startTime));
-        hardTimer = setTimeout(() => {
+        const armHardTimer = () => {
+          const remaining = remainingWallClock({
+            timeoutMs: config.timeoutMs,
+            elapsedMs: Date.now() - startTime,
+            dialogWaitMs,
+            pendingDialogs: state.progress.pendingDialogs,
+            recheckMs: DIALOG_RECHECK_MS,
+          });
+          if (remaining > 0) {
+            hardTimer = setTimeout(armHardTimer, remaining);
+            hardTimer.unref?.();
+            return;
+          }
           state.progress.error = `Exceeded the ${Math.round(config.timeoutMs / 1000)}s time limit.`;
           abortRun("Stopped: time limit reached.");
           finish("timeout");
-        }, remaining);
-        hardTimer.unref?.();
+        };
+        armHardTimer();
       }
 
       // A dead child settles the wait too — otherwise a crash would hang here.
@@ -213,6 +295,8 @@ export function startSubagentRun(request: RunRequest): RunHandle {
     let tempDir: string | undefined;
     let childExit = 0;
     let nudges = 0;
+    let sessionFile: string | undefined;
+    let sessionId: string | undefined;
 
     try {
       // Already stopped before we spawned anything — don't pay for a child.
@@ -228,6 +312,7 @@ export function startSubagentRun(request: RunRequest): RunHandle {
         args: [...piBinary.baseArgs, ...args],
         cwd: request.cwd,
         env,
+        onDialog: request.onDialog ? handleDialog : undefined,
       });
       client.on(handleEvent);
       client.start();
@@ -239,7 +324,15 @@ export function startSubagentRun(request: RunRequest): RunHandle {
       // ── Handshake ──────────────────────────────────────────────
       const childState = await client.tryRequest<{
         model?: { id?: string; provider?: string; contextWindow?: number } | null;
+        sessionFile?: string;
+        sessionId?: string;
       }>({ type: "get_state" }, HANDSHAKE_TIMEOUT_MS);
+
+      // Where the child's own transcript lives, straight from the child rather
+      // than guessed from the directory: a run is only traceable if the path in
+      // its report is the file it actually wrote.
+      if (childState?.sessionFile) sessionFile = childState.sessionFile;
+      if (childState?.sessionId) sessionId = childState.sessionId;
 
       if (childState?.model) {
         const { provider, id, contextWindow } = childState.model;
@@ -332,6 +425,8 @@ export function startSubagentRun(request: RunRequest): RunHandle {
       feedbacks: state.feedbacks,
       nudges,
       aborted,
+      ...(sessionFile ? { sessionFile } : {}),
+      ...(sessionId ? { sessionId } : {}),
     };
 
     if (state.feedbacks.length > 0) {
@@ -418,12 +513,16 @@ async function prepareLaunch(request: RunRequest, tempDir: string): Promise<Laun
       model: request.model,
       thinking: request.thinking,
       childExtensionPath: CHILD_EXTENSION_PATH,
+      sessionDir: request.sessionDir,
     }),
     env: {
       ...process.env,
       PI_SUBAGENT_ROLE: config.name,
       ...(identityPath ? { PI_SUBAGENT_IDENTITY_FILE: identityPath } : {}),
       ...(config.piDocs ? { PI_SUBAGENT_PI_DOCS: "1" } : {}),
+      // Tells the child's `ask` tool to send questions up to us instead of
+      // trying to render them, which it has no terminal to do.
+      ...(config.tools.includes(ASK_TOOL_NAME) ? { [ASK_TUNNEL_ENV]: "1" } : {}),
     },
     message: `Task: ${request.task}`,
   };

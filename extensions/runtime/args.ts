@@ -53,6 +53,15 @@ export function resolvePiBinary(): PiBinary {
 
 export interface IsolatedArgsInput {
   config: SubagentConfig;
+  /**
+   * Where the child writes its own session. Omit to run it ephemerally.
+   *
+   * Kept out of the parent's own session directory root on purpose: pi's
+   * session discovery reads `*.jsonl` from one directory and does not recurse,
+   * so a subfolder keeps subagent transcripts off `/resume` while leaving them
+   * exactly where the run that spawned them can be found.
+   */
+  sessionDir?: string;
   /** File holding the appended prompt (agent append + parent append + contract). */
   appendPromptPath?: string;
   model?: string;
@@ -69,7 +78,9 @@ export interface IsolatedArgsInput {
  */
 export function buildIsolatedArgs(input: IsolatedArgsInput): string[] {
   const { config } = input;
-  const args = ["--mode", "rpc", "--no-session", "--no-skills", "--no-extensions"];
+  const args = ["--mode", "rpc", "--no-skills", "--no-extensions"];
+  if (input.sessionDir) args.push("--session-dir", input.sessionDir);
+  else args.push("--no-session");
 
   for (const ext of config.extensions) args.push("-e", ext);
   if (input.childExtensionPath) args.push("-e", input.childExtensionPath);

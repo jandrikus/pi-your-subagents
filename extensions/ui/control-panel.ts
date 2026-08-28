@@ -12,6 +12,7 @@ import * as path from "node:path";
 import { Box, Key, Text, matchesKey } from "@earendil-works/pi-tui";
 
 import type { ConfigError, SubagentConfig } from "../agents/config";
+import type { PendingAsk } from "../ask-queue";
 import type { RunRegistry } from "../registry";
 import { formatDuration } from "../util/format";
 import { clip } from "../util/text";
@@ -23,17 +24,26 @@ export interface ControlPanelOptions {
   done: (result: string) => void;
   /** Agent files that failed to parse — shown so a typo does not just vanish. */
   errors?: ConfigError[];
+  /**
+   * Questions subagents are waiting on, so one is never only reachable by luck.
+   * Read on every frame: one can arrive while the panel is open.
+   */
+  getAsks?: () => PendingAsk[];
 }
+
+/** Returned by the panel when the user chose to answer a waiting question. */
+export const OPEN_ASK = "open-ask";
 
 export function createControlPanel(
   configs: SubagentConfig[],
   registry: RunRegistry,
-  { theme, done, errors = [] }: ControlPanelOptions,
+  { theme, done, errors = [], getAsks = () => [] }: ControlPanelOptions,
 ) {
   let selected = 0;
 
   const renderPanel = () => {
     const runs = registry.list();
+    const asks = getAsks();
     if (runs.length > 0) selected = Math.min(selected, runs.length - 1);
     else selected = 0;
 
@@ -51,6 +61,25 @@ export function createControlPanel(
       ),
     );
     panel.addChild(new Text("", 0, 0));
+
+    if (asks.length > 0) {
+      panel.addChild(new Text(`  ${theme.fg("accent", theme.bold("Waiting on you"))}`, 0, 0));
+      for (const ask of asks) {
+        const waited = formatDuration(Date.now() - ask.askedAt);
+        panel.addChild(
+          new Text(
+            `  ${theme.fg("accent", "?")} ${theme.fg("accent", theme.bold(`[${ask.label}]`))}  ` +
+              theme.fg("text", clip(ask.summary, 38)),
+            0,
+            0,
+          ),
+        );
+        panel.addChild(
+          new Text(`      ${theme.fg("dim", `${ask.open ? "on screen" : "waiting"} · ${waited}`)}`, 0, 0),
+        );
+      }
+      panel.addChild(new Text("", 0, 0));
+    }
 
     if (runs.length > 0) {
       panel.addChild(new Text(`  ${theme.fg("accent", theme.bold("Running"))}`, 0, 0));
@@ -115,14 +144,19 @@ export function createControlPanel(
     }
     panel.addChild(new Text("", 0, 0));
 
-    const actions = runs.length > 0
-      ? [
-          theme.fg("accent", "[↑/↓]") + theme.fg("dim", " select"),
-          theme.fg("accent", "[S]") + theme.fg("dim", " stop"),
-          theme.fg("accent", "[A]") + theme.fg("dim", " stop all"),
-          theme.fg("muted", "[Esc] close"),
-        ].join("  ")
-      : theme.fg("muted", "[Esc] close");
+    const keys: string[] = [];
+    if (runs.length > 0) {
+      keys.push(
+        theme.fg("accent", "[↑/↓]") + theme.fg("dim", " select"),
+        theme.fg("accent", "[S]") + theme.fg("dim", " stop"),
+        theme.fg("accent", "[A]") + theme.fg("dim", " stop all"),
+      );
+    }
+    if (asks.some((ask) => !ask.open)) {
+      keys.push(theme.fg("accent", "[Q]") + theme.fg("dim", " answer question"));
+    }
+    keys.push(theme.fg("muted", "[Esc] close"));
+    const actions = keys.join("  ");
     panel.addChild(new Text(`  ${actions}`, 0, 0));
     panel.addChild(new Text("", 0, 0));
     panel.addChild(new Text(theme.fg("accent", `└${"─".repeat(PANEL_WIDTH - 1)}┘`), 0, 0));
@@ -142,6 +176,13 @@ export function createControlPanel(
     handleInput(data: string): void {
       if (matchesKey(data, Key.escape)) {
         done("closed");
+        return;
+      }
+
+      // Answering is offered whether or not anything is still running: a
+      // question can outlive nothing but itself.
+      if (matchesKey(data, "q") && getAsks().some((ask) => !ask.open)) {
+        done(OPEN_ASK);
         return;
       }
 

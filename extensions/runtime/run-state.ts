@@ -39,6 +39,7 @@ export function createRunState(): RunState {
       lastMessage: "",
       streamingText: "",
       turns: [],
+      pendingDialogs: 0,
     },
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
     messages: [],

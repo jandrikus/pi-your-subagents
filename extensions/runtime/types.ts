@@ -43,6 +43,12 @@ export interface RunProgress {
   turns: Array<{ text: string; tools: string[] }>;
   retry?: RetryState;
   error?: string;
+  /**
+   * Blocking questions the child has put to the orchestrator and we have not
+   * answered yet. Non-zero means the subagent is deliberately silent: it is
+   * waiting on a human, not stuck, and the idle watchdog must not fire.
+   */
+  pendingDialogs: number;
 }
 
 export interface SubagentResult {
@@ -66,6 +72,9 @@ export interface SubagentResult {
   feedbackDir?: string;
   /** Number of times the agent had to be nudged to call `submit`. */
   nudges: number;
+  /** The child's own transcript, when it kept one. Reported for traceability. */
+  sessionFile?: string;
+  sessionId?: string;
   /** True when the run was cut short by the user or a timeout. */
   aborted: boolean;
 }

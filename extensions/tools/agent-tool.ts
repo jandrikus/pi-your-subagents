@@ -7,14 +7,22 @@
  * itself belongs to the runner.
  */
 
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
 import type { SubagentConfig } from "../agents/config";
-import { normalizeThinkingLevel } from "../agents/config";
-import { assembleTask, buildDefaultsGuideline, buildForkUserMessage } from "../agents/prompt";
+import { ASK_TOOL_NAME, normalizeThinkingLevel } from "../agents/config";
+import { assembleTask, buildDefaultsGuideline, buildForkUserMessage, buildQuestionMessage } from "../agents/prompt";
+import type { AskInbox } from "../ask-inbox";
+import type { AskQueue } from "../ask-queue";
 import type { RunRegistry } from "../registry";
+import { readAskRequest } from "../runtime/ask-protocol";
 import { resolveForkSource, type SessionManagerLike } from "../runtime/fork-source";
+import type { DialogRequest, DialogResponse } from "../runtime/rpc-client";
+import type { PiBinary } from "../runtime/args";
 import { startSubagentRun, type ForkContext, type RunHandle } from "../runtime/runner";
 import { buildRunSummary } from "../runtime/summary";
 import type { SubagentResult } from "../runtime/types";
@@ -31,13 +39,41 @@ export interface AgentToolDeps {
   registry: RunRegistry;
   /** The parent's current `--append-system-prompt`, captured per turn. */
   getParentAppend: () => string;
+  /** Questions subagents put to the user, and the overlay that answers them. */
+  askQueue: AskQueue;
+  /** Questions subagents put to the orchestrator first. */
+  askInbox: AskInbox;
+  /** Override the `pi` entry point to spawn (tests inject a stand-in child). */
+  piBinary?: PiBinary;
 }
 
 interface ToolContext {
   cwd: string;
   ui?: WidgetUi;
   model?: { id?: string; provider?: string };
-  sessionManager?: SessionManagerLike;
+  sessionManager?: SessionManagerLike & { getSessionDir?: () => string | undefined };
+}
+
+/**
+ * Where a subagent writes its own transcript: a `subagents/` folder beside the
+ * orchestrator's sessions, so a run's children are findable from the run.
+ *
+ * A subfolder rather than the directory itself because pi's session discovery
+ * reads `*.jsonl` from one level and does not recurse — subagent transcripts
+ * stay out of `/resume` while remaining exactly where you would look for them.
+ * Returns undefined when the parent keeps no sessions either; the child then
+ * runs ephemerally, as it always did.
+ */
+function subagentSessionDir(ctx: ToolContext): string | undefined {
+  const parentDir = ctx.sessionManager?.getSessionDir?.();
+  if (!parentDir) return undefined;
+  const dir = join(parentDir, "subagents");
+  try {
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  } catch {
+    return undefined; // unwritable: run ephemerally rather than fail the run
+  }
 }
 
 export function registerAgentTool(pi: ExtensionAPI, config: SubagentConfig, deps: AgentToolDeps): void {
@@ -57,6 +93,18 @@ export function registerAgentTool(pi: ExtensionAPI, config: SubagentConfig, deps
       const model = config.model || parentModelId(ctx);
 
       const background = boolArg(params.background, config.background);
+      const asksOrchestrator = config.tools.includes(ASK_TOOL_NAME) && config.askRoute === "orchestrator";
+
+      // A foreground run blocks this tool call until the child is done, which
+      // leaves the orchestrator unable to take the turn it would need to answer
+      // a question. So the first question detaches the run: we return now, the
+      // orchestrator answers on its next turn, and the report arrives later
+      // exactly as a background run's would. Runs that never ask are unaffected.
+      let detach: ((question: string) => void) | undefined;
+      /** Resolves with the question text to hand back, once one is asked. */
+      const detached = new Promise<string>((resolve) => {
+        detach = resolve;
+      });
       const fork = boolArg(params.fork, config.fork);
       // `thinking` is a string, so it could legitimately be a task parameter —
       // only treat it as the control argument when the agent declares no such param.
@@ -92,7 +140,47 @@ export function registerAgentTool(pi: ExtensionAPI, config: SubagentConfig, deps
         cwd: ctx.cwd,
         signal,
         startTime,
+        piBinary: deps.piBinary,
+        sessionDir: subagentSessionDir(ctx),
         createObserver: (state) => createRunWidget(ctx.ui, config, state, startTime),
+        onDialog: config.tools.includes(ASK_TOOL_NAME)
+          ? (dialog: DialogRequest): Promise<DialogResponse> => {
+              const payload = readAskRequest(dialog);
+              // Any other dialog from a child extension is declined, as before:
+              // only the ask tunnel has somewhere to go.
+              if (!payload) return Promise.resolve({ cancelled: true } as DialogResponse);
+              const target = { runId: toolCallId, agent: config.name, label: config.label, payload };
+
+              if (asksOrchestrator) {
+                // A foreground call's own result is the orchestrator's next
+                // input, so the question travels in it rather than as a message
+                // that would arrive after the orchestrator had already acted.
+                // A background run has no open call, so it gets the message.
+                const inline = !background;
+                const { handle, response } = deps.askInbox.open(target, { notify: !inline });
+                if (inline) {
+                  detach?.(
+                    buildQuestionMessage({
+                      handle,
+                      label: config.label,
+                      context: payload.context,
+                      questions: payload.questions,
+                    }),
+                  );
+                }
+                return response;
+              }
+
+              return deps.askQueue.enqueue({
+                ...target,
+                // Foreground: the orchestrator is already blocked on this call,
+                // so nothing is interrupted by showing the question now.
+                // Background: park it for the next quiet moment.
+                immediate: !background,
+                ctx: background ? undefined : ctx,
+              });
+            }
+          : undefined,
       });
 
       deps.registry.add({
@@ -109,6 +197,8 @@ export function registerAgentTool(pi: ExtensionAPI, config: SubagentConfig, deps
 
       const settle = (result: SubagentResult) => {
         deps.registry.remove(toolCallId);
+        deps.askQueue.cancelRun(toolCallId);
+        deps.askInbox.cancelRun(toolCallId);
         cleanupFork();
         const summary = buildRunSummary(result, { label: config.label, target: target || task, scope });
         const details: SubagentDetails = {
@@ -123,8 +213,8 @@ export function registerAgentTool(pi: ExtensionAPI, config: SubagentConfig, deps
         return { summary, details };
       };
 
-      // ── Background: return now, deliver the report in a later turn ──
-      if (background) {
+      /** Deliver the report in a later turn instead of returning it here. */
+      const deliverLater = () => {
         // The session can end (or be replaced) before a detached run finishes —
         // print mode is the common case — so delivery is always best effort.
         const deliver = (content: string, details: SubagentDetails) => {
@@ -145,6 +235,8 @@ export function registerAgentTool(pi: ExtensionAPI, config: SubagentConfig, deps
           })
           .catch((err: unknown) => {
             deps.registry.remove(toolCallId);
+            deps.askQueue.cancelRun(toolCallId);
+            deps.askInbox.cancelRun(toolCallId);
             cleanupFork();
             deliver(`${config.label} failed: ${errorText(err)}`, {
               agent: config.name,
@@ -155,34 +247,59 @@ export function registerAgentTool(pi: ExtensionAPI, config: SubagentConfig, deps
               status: "failed",
             });
           });
+      };
 
-        const lines = [
+      const startedResult = (lines: string[]) => ({
+        content: [{ type: "text", text: lines.join("\n") }],
+        details: {
+          agent: config.name,
+          label: config.label,
+          task,
+          target,
+          scope,
+          status: "started",
+        } satisfies SubagentDetails,
+      });
+
+      // ── Background: return now, deliver the report in a later turn ──
+      if (background) {
+        deliverLater();
+        return startedResult([
           `${config.label} started${target ? ` for: ${target}` : ""}.`,
           ...(scope ? [`Scope: ${scope}`] : []),
           "",
           `It runs in the background; its report will be delivered automatically when it finishes. ` +
             `End your turn now — do not poll or wait, and do not duplicate the work it is doing. ` +
             `You may spawn other subagents for unrelated work in the meantime.`,
-        ];
-        return {
-          content: [{ type: "text", text: lines.join("\n") }],
-          details: {
-            agent: config.name,
-            label: config.label,
-            task,
-            target,
-            scope,
-            status: "started",
-          } satisfies SubagentDetails,
-        };
+        ]);
       }
 
       // ── Foreground (default): block and return the report inline ──
       try {
-        const { summary, details } = settle(await handle.result);
+        const outcome = await Promise.race([
+          handle.result.then((result) => ({ result })),
+          detached.then((question) => ({ question })),
+        ]);
+
+        // It asked something. Answering needs a turn, and a turn cannot start
+        // while this call is open, so hand the turn back with the question in
+        // hand and let the run finish detached.
+        if ("question" in outcome) {
+          deliverLater();
+          return startedResult([
+            outcome.question,
+            "",
+            `The run continues in the background either way, and its report will be delivered when it ` +
+              `finishes. Do not poll, wait, or redo its work.`,
+          ]);
+        }
+
+        const { summary, details } = settle(outcome.result);
         return { content: [{ type: "text", text: summary }], details };
       } catch (err) {
         deps.registry.remove(toolCallId);
+        deps.askQueue.cancelRun(toolCallId);
+        deps.askInbox.cancelRun(toolCallId);
         cleanupFork();
         return {
           content: [{ type: "text", text: `${config.label} failed: ${errorText(err)}` }],
@@ -221,7 +338,11 @@ function buildParameterSchema(config: SubagentConfig) {
   }
 
   // Reserved control arguments, injected unless the agent claims the name.
-  if (!("fork" in fields)) {
+  // `fork` is withheld from an agent that can `ask`: registering the ask tool
+  // changes the child's system prompt, which a fork must keep byte-identical to
+  // the parent's. The YAML default is rejected at load for the same reason, so
+  // between the two an ask-capable agent can never end up forked.
+  if (!("fork" in fields) && !config.tools.includes(ASK_TOOL_NAME)) {
     fields.fork = Type.Optional(
       Type.Boolean({
         description:

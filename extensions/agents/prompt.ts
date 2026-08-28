@@ -11,6 +11,76 @@ import type { SubagentConfig } from "./config";
 // ── Parent side ────────────────────────────────────────────────────────
 
 /**
+ * Delivered to the orchestrator when a subagent asks something.
+ *
+ * The instructions ride in the message rather than in the system prompt on
+ * purpose: `answer_subagent` is registered without a promptSnippet so it stays
+ * out of the tool roster (which is what keeps a forked child's prompt
+ * byte-identical to the parent's), and a roster line about answering questions
+ * is noise in every turn where nothing is waiting.
+ */
+export function buildQuestionMessage(input: {
+  handle: string;
+  label: string;
+  context?: string;
+  questions: Array<{
+    id: string;
+    prompt: string;
+    type?: string;
+    optional?: boolean;
+    options?: Array<{ value: string; label: string; description?: string }>;
+  }>;
+}): string {
+  const lines: string[] = [
+    `${input.label} is blocked on a question and is waiting for you. Reference: ${input.handle}`,
+  ];
+  if (input.context) lines.push("", input.context);
+  lines.push("");
+
+  for (const question of input.questions) {
+    const kind = question.type === "confirm" ? "yes/no" : question.type === "text" ? "free text" : question.type;
+    const flags = [kind, question.optional ? "optional" : ""].filter(Boolean).join(", ");
+    lines.push(`- [${question.id}] ${question.prompt}${flags ? ` (${flags})` : ""}`);
+    for (const option of question.options ?? []) {
+      lines.push(`    ${option.value}${option.description ? ` — ${option.description}` : ` — ${option.label}`}`);
+    }
+  }
+
+  // The example is built from the actual questions, not a placeholder: a model
+  // shown `id: "..."` reaches for the value it picked as the id often enough to
+  // matter, and one entry per question is the shape it gets wrong next.
+  const example = input.questions
+    .map((question) => `{ id: "${question.id}", value: "${exampleValue(question)}" }`)
+    .join(", ");
+
+  lines.push(
+    "",
+    "Answer it yourself when you can. You hold the user's request and everything decided since; the subagent holds only its task, so questions it cannot answer are often ones you can.",
+    "",
+    `  answer_subagent({ ask: "${input.handle}", answers: [${example}] })`,
+    "",
+    "`id` is the question's id in brackets above, never the answer. One entry per question.",
+    "",
+    "Escalate when answering would mean inventing something. If your answer would come from your own taste, a guess about what they would prefer, or a general recommendation rather than from what this user has actually said or the code actually shows, it is not yours to give. Escalating puts the subagent's own question in front of them:",
+    "",
+    `  answer_subagent({ ask: "${input.handle}", escalate: true })`,
+    "",
+    "Do one or the other in this turn. If your turn ends with the question unanswered it goes to the user by itself, and the subagent stays blocked until then.",
+  );
+  return lines.join("\n");
+}
+
+/** A plausible value for this question, so the example is copyable as-is. */
+function exampleValue(question: {
+  type?: string;
+  options?: Array<{ value: string }>;
+}): string {
+  if (question.type === "confirm") return "true";
+  if (question.options?.length) return question.options[0].value;
+  return "your answer";
+}
+
+/**
  * Cross-cutting rules on HOW to use subagents. Deliberately agent-agnostic:
  * the live roster comes from each tool's promptSnippet and the per-agent rules
  * from its YAML `promptGuidelines`, so this block never drifts out of sync with
@@ -35,13 +105,15 @@ Read-only reconnaissance before a change, and review after one, are the stronges
 
 ### Briefing
 
-A subagent cannot ask you follow-up questions, and unless you fork it, it has no memory of this conversation. Its report is only as good as the brief. Give it:
+Unless you fork it, a subagent has no memory of this conversation, and most of them cannot ask you anything. Its report is only as good as the brief. Give it:
 - the goal as an outcome, not a topic
 - where to look: paths, modules, commands, branches
 - what you already know or have ruled out, so it does not redo your work
 - what "done" looks like, and what you want back
 
 If you are about to write "look into X", stop and state what you actually need to know.
+
+An agent that can \`ask\` is the exception: it will come back to you with a question rather than guess. That is not a licence to brief it loosely — a question costs a round trip and, if you have to escalate it, the user's attention.
 
 ### Running
 

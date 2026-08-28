@@ -87,22 +87,29 @@ function renderWidget(
 
   // ── Header ──
   const running = progress.status === "running" || progress.status === "retrying" || progress.status === "compacting";
-  const waiting = running && progress.toolCount === 0 && !progress.streamingText;
+  // A subagent blocked on a question is silent, and silence otherwise reads as
+  // "stuck" here. Say what it is actually waiting for, and say it first.
+  const asking = progress.pendingDialogs > 0;
+  const waiting = running && !asking && progress.toolCount === 0 && !progress.streamingText;
   const icon =
     progress.status === "failed" ? "✗"
       : progress.status === "completed" ? "✓"
+      : asking ? "?"
       : progress.status === "retrying" ? "⟲"
       : waiting ? "⏳"
       : "⟳";
   const iconColor =
     progress.status === "failed" ? "error"
       : progress.status === "completed" ? "success"
+      : asking ? "accent"
       : progress.status === "retrying" ? "warning"
       : waiting ? "dim"
       : "warning";
 
   const stateNote =
-    progress.status === "retrying" && progress.retry
+    asking
+      ? ` · asks you a question${progress.pendingDialogs > 1 ? ` (${progress.pendingDialogs})` : ""}`
+      : progress.status === "retrying" && progress.retry
       ? ` · retry ${progress.retry.attempt}/${progress.retry.maxAttempts}`
       : progress.status === "compacting" ? " · compacting"
       : waiting ? " · waiting for LLM…"

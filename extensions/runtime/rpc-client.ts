@@ -33,6 +33,22 @@ interface RpcResponse {
   error?: string;
 }
 
+/** A blocking UI request from a child extension, as it arrives on the wire. */
+export interface DialogRequest {
+  id: string;
+  method: string;
+  title?: string;
+  message?: string;
+  options?: string[];
+  placeholder?: string;
+  content?: string;
+}
+
+/** What we send back. Shapes follow docs/rpc.md, per method. */
+export type DialogResponse =
+  | { cancelled: true }
+  | { value?: string; confirmed?: boolean };
+
 export interface RpcClientOptions {
   command: string;
   args: string[];
@@ -40,9 +56,17 @@ export interface RpcClientOptions {
   env: NodeJS.ProcessEnv;
   /** How long a command may wait for its response before rejecting. */
   requestTimeoutMs?: number;
+  /**
+   * Answers a child extension's blocking dialog request — this is how a
+   * subagent reaches the human in front of the orchestrator.
+   *
+   * Omit it and dialogs are declined immediately, which is the right default
+   * for a headless client: a child that asks would otherwise wedge the run.
+   */
+  onDialog?: (request: DialogRequest) => Promise<DialogResponse>;
 }
 
-/** Dialog UI methods a child extension may request; we decline them (headless). */
+/** Dialog UI methods a child extension may request. */
 const DIALOG_METHODS = new Set(["select", "confirm", "input", "editor"]);
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -59,6 +83,8 @@ export class PiRpcClient {
   private exited = false;
   private exitCode: number | null = null;
   private stderrChunks: string[] = [];
+  /** Dialog ids sent by the child that we have not answered yet. */
+  private readonly openDialogs = new Set<string>();
   private readonly requestTimeoutMs: number;
 
   constructor(private readonly options: RpcClientOptions) {
@@ -160,6 +186,9 @@ export class PiRpcClient {
     if (!proc) return 0;
     if (this.exited) return this.exitCode ?? 0;
 
+    // A child blocked on a question ignores `abort` and never reaches the
+    // stdin close, so release it before asking it to stop.
+    this.cancelOpenDialogs();
     if (opts.abort) this.notify({ type: "abort" });
     try {
       proc.stdin.end();
@@ -213,10 +242,12 @@ export class PiRpcClient {
       }
     }
 
-    // Headless client: decline dialogs immediately so a child extension that
-    // asks for input cannot wedge the run.
+    // Blocking dialog from a child extension. The child is stopped dead until
+    // we answer, so answer exactly once, whatever happens, and do not fan the
+    // request out to listeners — it is a request to us, not an event.
     if (message.type === "extension_ui_request" && DIALOG_METHODS.has(String(message.method))) {
-      this.write({ type: "extension_ui_response", id: message.id, cancelled: true });
+      this.handleDialog(message as unknown as DialogRequest);
+      return;
     }
 
     for (const listener of this.listeners) {
@@ -226,6 +257,35 @@ export class PiRpcClient {
         /* a broken listener must not break the stream */
       }
     }
+  }
+
+  /**
+   * Route one dialog to the handler and answer it.
+   *
+   * The id is remembered until it is answered so `shutdown()` can release a
+   * child that is still blocked on a question nobody is going to answer.
+   */
+  private handleDialog(request: DialogRequest): void {
+    const handler = this.options.onDialog;
+    if (!handler) {
+      this.write({ type: "extension_ui_response", id: request.id, cancelled: true });
+      return;
+    }
+
+    this.openDialogs.add(request.id);
+    void handler(request)
+      .then((response) => this.answerDialog(request.id, response))
+      .catch(() => this.answerDialog(request.id, { cancelled: true }));
+  }
+
+  private answerDialog(id: string, response: DialogResponse): void {
+    if (!this.openDialogs.delete(id)) return; // already answered (shutdown raced us)
+    this.write({ type: "extension_ui_response", id, ...response });
+  }
+
+  /** Unblocks a child still waiting on a dialog, so it can flush and exit. */
+  private cancelOpenDialogs(): void {
+    for (const id of [...this.openDialogs]) this.answerDialog(id, { cancelled: true });
   }
 
   private failPending(err: Error): void {

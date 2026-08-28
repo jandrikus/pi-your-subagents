@@ -3,6 +3,7 @@
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
 import { Box, Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 
+import type { AskRecord } from "../runtime/ask-protocol";
 import { finalOutput } from "../runtime/summary";
 import type { SubagentResult } from "../runtime/types";
 import {
@@ -26,6 +27,98 @@ export interface SubagentDetails {
 }
 
 export const BACKGROUND_MESSAGE_TYPE = "subagent-result";
+
+/**
+ * Session entry type for a question a subagent put to the user.
+ *
+ * An entry, not a message: it is a record of what was decided, durable and
+ * scrollable, but it never enters the LLM's context. The subagent already
+ * carries the answer into its own report, so putting it in the prompt as well
+ * would pay tokens to say the same thing twice.
+ */
+export const ASK_ENTRY_TYPE = "subagent-ask";
+
+/** Custom message carrying a subagent's question to the orchestrator. */
+export const QUESTION_MESSAGE_TYPE = "subagent-question";
+
+/**
+ * The question as the orchestrator receives it.
+ *
+ * Collapsed it is a single line: the model reads the full text, but the user
+ * mostly needs to know that a subagent is waiting and on what. The instructions
+ * to the model make up most of the body and are worth hiding by default.
+ */
+export function renderQuestionMessage(
+  content: string,
+  details: { handle?: string; label?: string } | undefined,
+  expanded: boolean,
+  theme: any,
+) {
+  const box = new Box(1, 0, (t: string) => theme.bg("customMessageBg", t));
+  const label = details?.label ?? "A subagent";
+  const handle = details?.handle ? theme.fg("dim", ` (${details.handle})`) : "";
+  box.addChild(
+    new Text(
+      `${theme.fg("accent", "?")} ${theme.fg("toolTitle", theme.bold(label))}${handle} ` +
+        theme.fg("dim", "— asks the orchestrator"),
+      0,
+      0,
+    ),
+  );
+
+  // The questions, without the call-syntax instructions meant for the model.
+  const asked = content
+    .split("\n")
+    .filter((line) => line.startsWith("- ["))
+    .map((line) => line.slice(2));
+  if (!expanded) {
+    for (const line of asked) box.addChild(new Text(`  ${theme.fg("text", clip(line, 72))}`, 0, 0));
+    if (asked.length === 0) box.addChild(new Text(`  ${theme.fg("dim", "(expand for the question)")}`, 0, 0));
+    return box;
+  }
+
+  for (const line of content.split("\n")) box.addChild(new Text(`  ${theme.fg("dim", line)}`, 0, 0));
+  return box;
+}
+
+/**
+ * A subagent's question and the answer it was given.
+ *
+ * Collapsed it is one line per question; expanded it also shows the question
+ * text, so the record still makes sense to someone reading the session later
+ * who never saw the overlay.
+ */
+export function renderAskRecord(record: AskRecord, expanded: boolean, theme: any) {
+  const box = new Box(1, 0, (t: string) => theme.bg("customMessageBg", t));
+  const count = record.lines.length;
+  const who = record.answeredBy === "orchestrator" ? "answered by the orchestrator" : "answered";
+  const outcome =
+    record.outcome === "answered"
+      ? theme.fg("dim", `${who} in ${formatDuration(record.waitedMs)}`)
+      : record.outcome === "cancelled"
+        ? theme.fg("warning", "dismissed")
+        : theme.fg("dim", "nobody available");
+
+  box.addChild(
+    new Text(
+      `${theme.fg("accent", "?")} ${theme.fg("toolTitle", theme.bold(record.label))} ` +
+        theme.fg("dim", `asked ${count} question${count === 1 ? "" : "s"} — `) +
+        outcome,
+      0,
+      0,
+    ),
+  );
+  if (record.context) box.addChild(new Text(`  ${theme.fg("dim", clip(record.context, 72))}`, 0, 0));
+
+  for (const line of record.lines) {
+    if (expanded) box.addChild(new Text(`  ${theme.fg("dim", clip(line.prompt, 72))}`, 0, 0));
+    const mark = line.answer ? theme.fg("success", "✓") : theme.fg("dim", "—");
+    const answer = line.answer ? theme.fg("text", line.answer) : theme.fg("dim", "no answer");
+    box.addChild(new Text(`  ${mark} ${theme.fg("accent", line.label)}: ${answer}`, 0, 0));
+    if (line.note) box.addChild(new Text(`      ${theme.fg("dim", `↳ ${line.note}`)}`, 0, 0));
+  }
+  return box;
+}
 
 /** One-line call header: `Scout ./src/auth [full file]`. */
 export function renderCall(label: string, args: Record<string, unknown>, theme: any) {
@@ -123,6 +216,12 @@ export function renderResult(
     container.addChild(new Spacer(1));
     container.addChild(new Text(usageLine, 0, 0));
   }
+  // Where the subagent's own transcript is. Shown here rather than in the
+  // summary the orchestrator reads: it is for the person auditing the run, and
+  // a path in the prompt is tokens the model has no use for.
+  if (result.sessionFile) {
+    container.addChild(new Text(theme.fg("dim", `Transcript: ${result.sessionFile}`), 0, 0));
+  }
   return container;
 }
 
@@ -148,6 +247,9 @@ export function renderBackgroundMessage(
   if (expanded && content) {
     box.addChild(new Spacer(1));
     box.addChild(new Markdown(content, 0, 0, getMarkdownTheme()));
+    if (details?.result?.sessionFile) {
+      box.addChild(new Text(theme.fg("dim", `Transcript: ${details.result.sessionFile}`), 0, 0));
+    }
   } else {
     box.addChild(new Text(theme.fg("text", firstLines(content || "(no content)", 5)), 0, 0));
   }

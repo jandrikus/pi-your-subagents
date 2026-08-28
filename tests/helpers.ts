@@ -29,6 +29,7 @@ export function makeConfig(overrides: Partial<SubagentConfig> = {}): SubagentCon
     idleTimeoutMs: DEFAULT_SETTINGS.idleTimeoutMs,
     timeoutMs: 0,
     submitNudges: DEFAULT_SETTINGS.submitNudges,
+    askRoute: DEFAULT_SETTINGS.askRoute,
     sourcePath: "/agents/scout.yml",
     ...overrides,
   };

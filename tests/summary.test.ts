@@ -15,6 +15,7 @@ function makeResult(overrides: Partial<SubagentResult> = {}): SubagentResult {
     progress: {
       status: "completed",
       recentTools: [],
+      pendingDialogs: 0,
       toolCount: 0,
       durationMs: 0,
       lastMessage: "",

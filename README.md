@@ -19,12 +19,14 @@ Local agents override global agents with the same name — including `enabled: f
 - **Foreground or background** — results inline by default; opt into detached execution per call or per agent
 - **Fork the parent** — optionally fork the parent conversation so the subagent inherits full context and the provider's prompt cache stays warm
 - **`submit` / `feedback`** — two tools every subagent always has: deliver a clean final result, and flag walls or missing capabilities (persisted for inspection)
+- **`ask`** — an opt-in tool that lets a subagent ask a real question mid-run: the orchestrator answers what it can from context, and escalates the rest to you
 - **Submit nudge** — an agent that stops without submitting is asked once (budgeted) to deliver its result properly
 - **Cooperative stop** — `abort` + closed stdin lets a child flush its session and exit cleanly; signals are only an escalation path
+- **Traceable** — every subagent keeps its own transcript next to the orchestrator's sessions
 - **Authoritative usage** — tokens, cost and real context-window occupancy come from the child's own `get_session_stats`
 - **Transient errors** — handled by pi's built-in auto-retry inside the child and surfaced live in the widget
 - **Watchdogs** — per-agent idle timeout (default 10 min) and an optional hard wall-clock limit
-- **Control panel** — `Ctrl+Shift+1` to inspect running agents, stop one or stop all
+- **Control panel** — `Ctrl+Shift+1` to inspect running agents, answer a waiting question, stop one run or stop all
 
 ## Why RPC mode
 
@@ -37,7 +39,7 @@ The child speaks pi's RPC protocol (`docs/rpc.md` in `@earendil-works/pi-coding-
 | Usage / context window | scraped from the event stream | `get_session_stats`, `get_state` |
 | Transient provider errors | respawn the whole child from the parent | pi's own auto-retry, reported as events |
 | Agent that forgets `submit` | lost, fall back to trailing prose | ask it to submit and continue the session |
-| Child extension opening a dialog | hangs until the activity timeout | declined immediately by the client |
+| Child extension opening a dialog | hangs until the activity timeout | answered by the client — this is what carries `ask` |
 
 ## Agent YAML Format
 
@@ -50,12 +52,14 @@ promptGuidelines:
 tools:
   - read
   - grep
+  - ask              # optional: let it ask you a question mid-run (see below)
 model: ""            # empty = use the parent's current model
 extensions: []       # extra extensions to load in the child
 enabled: true        # false = discovered but not registered
 fork: false          # default for the `fork` arg (see Execution Modes)
 background: false    # default for the `background` arg (see Execution Modes)
 thinking: ""         # off, minimal, low, medium, high, xhigh, max; "" = inherit the parent's
+askRoute: orchestrator # who answers this agent's questions first (see below)
 includeParentAppendSystemPrompt: true  # forward the parent's append (see System Prompt)
 submitNudges: 1      # how often to ask for `submit` before giving up (0 = never)
 idleTimeoutMs: 600000  # stop the run after this much silence from the child
@@ -160,6 +164,12 @@ The reasoning level for the run — `off`, `minimal`, `low`, `medium`, `high`,
 `xhigh`, or `max`. An empty value (default) inherits the parent's current level.
 Raise it for hard analysis, lower it for quick recon or to save tokens.
 
+## Subagent transcripts
+
+An isolated subagent keeps its own session, written to a `subagents/` folder beside the orchestrator's own sessions. The path is reported on the expanded tool result and background report (`Transcript: …`), and comes from the child itself rather than being guessed, so it is the file that was actually written.
+
+pi's session discovery reads `*.jsonl` from one directory and does not recurse, so these stay out of `/resume` and out of `--continue` while remaining exactly where you would look for the children of a given run. A parent with no session of its own (print mode, an ephemeral SDK session) leaves its children ephemeral too. Forked children are unaffected — they already persist alongside the session they forked.
+
 ## Reporting back: `submit` & `feedback`
 
 Beyond its declared `tools`, every subagent is always given two extra tools — in
@@ -207,6 +217,64 @@ is rendered into whichever channel applies, so the two can never drift apart.
 Making the isolated path possible is what `identity` bought: before it, an
 isolated child had no roster and no guidelines section at all.
 
+## Asking you a question
+
+A subagent that hits an ambiguous requirement can either guess or stop. Give it `ask` and it gets a third option: put the question in front of you and wait.
+
+```yaml
+name: implementer
+label: Implementer
+tools: [read, edit, ask]
+```
+
+That is the whole setup. Listing `ask` also loads the extension that backs it into the child (`askExtension`, default `npm:pi-ask-questions`) — you do not add it to `extensions` yourself.
+
+### Who answers
+
+By default the question goes to the **orchestrator first**, not to you. Most of what a subagent gets stuck on, the orchestrator already knows: it holds your original request and every decision made since, while the child was started with a task and nothing else. It answers with `answer_subagent`, or escalates.
+
+```yaml
+askRoute: orchestrator   # default — the parent answers, and escalates what is yours
+askRoute: user           # skip the parent, always ask you
+```
+
+Escalation is not a relay. `answer_subagent({ ask, escalate: true })` hands **the subagent's own question**, unchanged, to your overlay, and your answer goes straight back to the subagent — the orchestrator never paraphrases it in either direction.
+
+If the orchestrator's turn ends with a question still unanswered, it escalates to you by itself. A parent that ignores the message, or fails mid-turn, can never strand a subagent.
+
+**Whether the orchestrator escalates the right things is a property of the model running it, not of this extension.** On a genuinely open question — one with no answer in the conversation or the code — a small model will often answer anyway rather than escalate, and it is not consistent about which it does. If an agent asks questions that are always the user's to answer, set `askRoute: user` and take the orchestrator out of the loop rather than relying on its judgement.
+
+### How it works
+
+The child has a UI context but no terminal of its own: in RPC mode `ctx.ui.input()` is a real blocking round-trip to whoever spawned it. pi-ask-questions packs the entire ask into one such request, we unpack it, render it with **the same overlay you get for your own questions** — tabs, notes, review step — and send the answer back down. The subagent receives it as its tool result and carries on.
+
+| Where it was called | What happens |
+|---|---|
+| **Foreground run** | With `askRoute: user`, the overlay opens right away — nothing is interrupted, since the orchestrator is already blocked on that tool call. With `askRoute: orchestrator`, see **A foreground run that asks detaches** below. |
+| **Background run** | The question is parked and the widget and status bar show it waiting. It opens at the next quiet moment — usually immediately, since a background run outlives the turn that started it — or on demand from the control panel (`Q`). |
+
+Questions queue and are shown one at a time, oldest first, however many subagents are running.
+
+### A foreground run that asks detaches
+
+An orchestrator cannot start a turn while one of its own tool calls is open. So a foreground subagent whose question is routed to the orchestrator would deadlock: the child waits for the parent, the parent waits for the child.
+
+The first question therefore **detaches the run**, and the question comes back as the tool call's own result. The orchestrator gets its turn back with the question already in hand, answers it in that same turn, and the subagent's report is delivered later as a message, exactly like a background run's. A foreground run that never asks is unaffected and still returns its report inline.
+
+The question rides in the result rather than following as a separate message because the result is the orchestrator's very next input: a message would arrive after it had already acted. A model told to answer a question it has not been given will escalate it blind, which spends your attention on a decision the orchestrator could have made.
+
+Every question and its answer — including who answered it, the orchestrator or you — is written into the orchestrator's session as a `subagent-ask` entry and rendered in the transcript, so the decision is still there in the scrollback and in the session file afterwards. It is an **entry**, not a message: it does not enter the LLM's context. The subagent already carries the answer into its own report, so putting it in the prompt too would pay tokens to say the same thing twice.
+
+The subagent stays blocked the entire time, which is the point: **its watchdogs are held open while a question is outstanding**. An unanswered question does not count as silence for the idle timeout, and time you spend answering does not count against `timeoutMs`. Take as long as you like.
+
+Dismissing the overlay answers `cancelled`, which the subagent's own guidelines tell it to read as permission to proceed on its own judgement and say what it assumed. The same happens if pi-ask-questions is not installed at all, or if the run is stopped while a question is still queued — a stopped child is always released rather than left blocked.
+
+Only questions from `ask` are honoured. Any other dialog a child extension opens is still declined immediately, as it always was, so a stray `ctx.ui.select()` cannot wedge a run.
+
+### Not with `fork`
+
+`ask` and `fork: true` are refused together, at load, with an error naming the reason. Registering the tool adds its snippet and guidelines to the child's system prompt, and a forked child's prompt must stay byte-identical to the parent's or the provider's cache misses — a failure with no visible symptom. An ask-capable agent is not offered the `fork` argument either, so it cannot be forked per call.
+
 ## Installation
 
 ```bash
@@ -221,7 +289,9 @@ Extension settings live in `~/.pi/config/pi-your-subagents/settings.json`:
 {
   "keybinding": 1,
   "submitNudges": 1,
-  "idleTimeoutMs": 600000
+  "idleTimeoutMs": 600000,
+  "askExtension": "npm:pi-ask-questions",
+  "askRoute": "orchestrator"
 }
 ```
 
@@ -230,6 +300,8 @@ Extension settings live in `~/.pi/config/pi-your-subagents/settings.json`:
 | `keybinding` | `1` | Number key for the control panel (`Ctrl+Shift+N`) |
 | `submitNudges` | `1` | Default nudge budget for agents that do not set one |
 | `idleTimeoutMs` | `600000` | Default idle timeout for agents that do not set one |
+| `askExtension` | `npm:pi-ask-questions` | Extension loaded into a child that lists the `ask` tool. Point it at a local checkout to develop against one |
+| `askRoute` | `orchestrator` | Default `askRoute` for agents that do not set one |
 
 ## Architecture
 
@@ -241,8 +313,11 @@ extensions/
   agents/
     config.ts           YAML schema, validation, discovery, settings
     prompt.ts           every piece of prose shown to a parent or a child
+  ask-inbox.ts          questions the orchestrator answers, and escalation
+  ask-queue.ts          questions for the user, shown one at a time
   runtime/
-    rpc-client.ts       JSONL framing, commands/responses, graceful shutdown
+    ask-protocol.ts     the parent's half of the ask tunnel
+    rpc-client.ts       JSONL framing, commands/responses, dialogs, graceful shutdown
     args.ts             pi binary resolution and CLI arguments
     run-state.ts        event stream → run state (pure reducer)
     runner.ts           one run, start to finish
@@ -252,6 +327,7 @@ extensions/
     types.ts            run state, usage, result, observer
   tools/
     agent-tool.ts       one agent definition → one LLM-callable tool
+    answer-tool.ts      answer_subagent: the orchestrator's reply
     reporting-tools.ts  submit / feedback
   ui/
     widget.ts           live progress widget (a pure view over run state)
