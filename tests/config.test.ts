@@ -154,6 +154,18 @@ describe("loadAgentCatalog", () => {
     expect(errors).toEqual([]);
   });
 
+  it("follows a symlinked agent file, and ignores a broken link", () => {
+    const store = fs.mkdtempSync(path.join(os.tmpdir(), "agent-store-"));
+    writeAgent(store, "scout.yml", MINIMAL);
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.symlinkSync(path.join(store, "scout.yml"), path.join(globalDir, "scout.yml"));
+    fs.symlinkSync(path.join(store, "gone.yml"), path.join(globalDir, "gone.yml"));
+
+    const { configs, errors } = loadAgentCatalog(globalDir, localDir);
+    expect(configs.map((c) => c.name)).toEqual(["scout"]);
+    expect(errors).toEqual([]);
+  });
+
   it("reports a broken file instead of silently dropping it", () => {
     writeAgent(globalDir, "scout.yml", MINIMAL);
     writeAgent(globalDir, "broken.yml", "name: [unclosed");

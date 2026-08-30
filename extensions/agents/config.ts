@@ -316,9 +316,9 @@ function loadDir(
   }
 
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
-    if (!entry.isFile()) continue;
     if (!entry.name.endsWith(".yml") && !entry.name.endsWith(".yaml")) continue;
     const file = path.join(dir, entry.name);
+    if (!resolvesToFile(entry, file)) continue;
     try {
       const config = parseAgentConfig(fs.readFileSync(file, "utf-8"), file, defaults);
       map.set(config.name, config);
@@ -328,6 +328,20 @@ function loadDir(
   }
 
   return map;
+}
+
+/**
+ * Dirent.isFile() is false for a symlink, and agent files are routinely symlinked
+ * in from a dotfiles repo. Follow the link rather than silently dropping the agent.
+ */
+function resolvesToFile(entry: fs.Dirent, file: string): boolean {
+  if (entry.isFile()) return true;
+  if (!entry.isSymbolicLink()) return false;
+  try {
+    return fs.statSync(file).isFile();
+  } catch {
+    return false; // broken link
+  }
 }
 
 /**
